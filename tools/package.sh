@@ -25,7 +25,11 @@ if [[ "${1:-}" == "--source" ]]; then
   shift
 fi
 
-PHP_VER="${1:?usage: package.sh [--source] <php-version>}"
+if [[ $# -ne 1 ]] || [[ ! $1 =~ ^[0-9]+\.[0-9]+$ ]]; then
+  printf 'Error: expected exactly one PHP version argument in X.Y format\n' >&2
+  exit 1
+fi
+PHP_VER="$1"
 EXT_NAME="guard"
 
 # Always run from checkout root
@@ -73,8 +77,23 @@ PHP_CONFIG="$(type -P php-config || true)"
 PHPIZE="$(type -P phpize || true)"
 [[ -n "$PHPIZE" && "$PHPIZE" == /* ]] || PHPIZE="$PWD/$PHPIZE"
 
-if [[ ! -x "$PHP_CONFIG" || ! -x "$PHPIZE" ]]; then
+if [[ ! -f "$PHP_CONFIG" || ! -x "$PHP_CONFIG" || ! -f "$PHPIZE" || ! -x "$PHPIZE" ]]; then
   echo "php-config / phpize not found for PHP ${PHP_VER}. Install php${PHP_VER}-dev." >&2
+  exit 1
+fi
+
+if ! php_config_ver="$("$PHP_CONFIG" --version)"; then
+  printf 'Error: php-config --version failed\n' >&2
+  exit 1
+fi
+
+if [[ ! $php_config_ver =~ ^([0-9]+\.[0-9]+)\.[0-9]+([A-Za-z.+~-][0-9A-Za-z.+~-]*)?$ ]]; then
+  printf 'Error: unparseable php-config --version output: %s\n' "$php_config_ver" >&2
+  exit 1
+fi
+
+if [[ ${BASH_REMATCH[1]} != "$PHP_VER" ]]; then
+  printf 'Error: php-config --version (%s) does not match requested PHP %s\n' "$php_config_ver" "$PHP_VER" >&2
   exit 1
 fi
 

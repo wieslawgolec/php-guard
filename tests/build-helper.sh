@@ -50,6 +50,11 @@ chmod +x "$bin/"*
 export PATH="$bin:$PATH"
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
+rc=0
+bash "$tmp/build.sh" 8.3 bad >"$tmp/o" 2>"$tmp/e" || rc=$?
+[[ "$rc" -eq 2 ]] || fail "invalid version: expected 2, got $rc"
+grep -Fq "invalid PHP version 'bad'" "$tmp/e" || fail "missing diagnostic for bad"
+[[ ! -e "$tmp/build" ]] || fail "build directory created before validation"
 
 out="$(bash "$tmp/build.sh" 8.2 8.3)"
 for v in 8.2 8.3; do

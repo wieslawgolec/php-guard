@@ -126,23 +126,12 @@ cp "${BUILD_DIR}/modules/${EXT_NAME}.so" "$PKG_DIR/usr/lib/php/${EXT_DIR_NAME}/$
 cp packaging/guard.ini "$PKG_DIR/etc/php/${PHP_VER}/mods-available/${EXT_NAME}.ini"
 cp packaging/rules.conf "$PKG_DIR/etc/php-guard/${PHP_VER}/rules.conf"
 
-cat > "$PKG_DIR/DEBIAN/control" <<EOF
-Package: ${PKG_NAME}
-Version: ${DEB_VERSION}
-Architecture: ${ARCH}
-Maintainer: Wieslaw Golec <wieslawgolec@crazysales.com.au>
-Section: php
-Priority: optional
-Homepage: https://github.com/wieslawgolec/php-guard
-Depends: php${PHP_VER}-common
-Provides: php-guard
-Multi-Arch: same
-Description: PHP security guard extension for PHP ${PHP_VER}
- php-guard hooks dangerous functions (exec, system, shell_exec, passthru,
- proc_open, popen, pcntl_exec, putenv, dl, assert) and eval(), logs every
- call, and can optionally block them according to configurable POSIX
- Extended Regular Expression rules.
-EOF
+awk -v php_ver="$PHP_VER" -v deb_version="$DEB_VERSION" -v arch="$ARCH" '{
+  gsub(/@PHP_VER@/, php_ver)
+  gsub(/@DEB_VERSION@/, deb_version)
+  gsub(/@ARCH@/, arch)
+  print
+}' packaging/control.in > "$PKG_DIR/DEBIAN/control"
 
 cat > "$PKG_DIR/DEBIAN/postinst" <<EOF
 #!/bin/sh

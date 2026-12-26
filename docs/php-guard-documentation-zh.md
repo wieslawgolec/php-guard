@@ -195,11 +195,17 @@ guard.allow_log_file=/var/log/php-guard-uploads.log
 
 ## 规则与白名单格式
 
-每行一条规则：`函数名<TAB|空格>模式`。
+规则文件和白名单文件使用相同格式。经典的两字段规则完全向后兼容。
+
+### 经典格式（仍受支持）
+
+```
+函数名    参数模式
+```
 
 - 空行和 `#` 开头行被忽略。
-- `*` 或空模式为通配符。
-- POSIX 扩展正则表达式。
+- 参数模式为 POSIX 扩展正则表达式（`REG_EXTENDED | REG_NOSUB`）。
+- 模式 `*`（或空模式）匹配所有参数。
 - `regcomp` 失败 → 警告，规则忽略。
 
 示例：
@@ -211,7 +217,54 @@ eval        (base64_decode|eval|system|exec|passthru)
 shell_exec  .*
 ```
 
-白名单优先。
+### 扩展格式（字段条件）
+
+可在前两个 token 后添加可选的 `field=pattern` 条件。同一行上的所有条件为 **AND** 关系。
+
+语法：
+
+```
+函数名  参数模式  [field=pattern ...]
+```
+
+- 第一个 token：函数名或 `*`（通配）。
+- 第二个 token：参数模式（POSIX ERE），或 `*` 跳过参数检查。
+- 后续 token：可选条件。
+- 值恰好为 `*` 时为 no-op（忽略该条件）。
+- 未写出的字段不检查。
+- 值中的 `*` 为 glob 通配符（匹配任意序列，包括 `/`）。
+- 值可用双引号或单引号包裹以保留空格和特殊字符。
+
+支持的字段：
+
+| 字段               | 含义                                       |
+|--------------------|--------------------------------------------|
+| `file`             | 调用所在文件（最近的用户帧）               |
+| `backtrace_file`   | 最近回溯帧的文件                           |
+| `header`           | 完整序列化的 HTTP 头 blob                  |
+| `header.<Name>`    | 特定头（名称大小写不敏感）                 |
+| `user_agent`       | User-Agent 便捷字段                        |
+
+示例：
+
+```
+exec  (.*)  file=/var/www/upload/*
+system *    backtrace_file=*/eval/*.php
+exec  (.*)  header.User-Agent=*curl*  header.X-Requested-With=XMLHttpRequest
+exec  *     header=*internal-proxy*
+exec  "(.*)(&& |\|\| |;)(.*)"  header.User-Agent="*Mozilla*Windows*"
+```
+
+匹配语义（规则和白名单均适用）：
+
+1. 匹配函数名（除非为 `*`）。
+2. 匹配参数正则（除非为 `*`）。
+3. 对每个写出的条件：模式恰好为 `*` 则忽略；所需字段缺失则不匹配；否则进行 glob 匹配（`fnmatch`，不带 `FNM_PATHNAME`）。
+4. 白名单仍优先于阻断规则。
+
+未知字段名为加载时解析错误（避免拼写错误静默失效约束）。现有两字段规则无需修改即可加载。
+
+白名单条目优先于同函数的黑名单匹配（当存在文件/头条件时同样适用）。
 
 ## 日志格式
 

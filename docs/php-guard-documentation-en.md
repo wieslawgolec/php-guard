@@ -59,7 +59,6 @@ The extension is regularly tested against PHP 8.6 (GA) and 8.7 (git master).
 - Hooks the listed dangerous functions and `eval()`.
 - Three main operating modes plus an explicit `none`/`disabled` state.
 - Directory policies via `policy.d/` (INI-style files that override mode and allow-log per path prefix; longest match wins).
-- Extended rule matching on additional call context fields: `file`, `backtrace_file`, `header`, `header.<Name>`, and `user_agent`. Conditions are optional, ANDed, and accept `*` as a glob wildcard or as a whole-value no-op. Values may be quoted to preserve spaces and shell metacharacters.
 - Per-request log line cap (`guard.max_log_lines_per_request`, default 1000); after the cap, one `TRUNCATED` line is emitted and further lines are suppressed for that request.
 - Log file size cap (`guard.max_log_size`, default 104857600 = 100 MiB); writes are skipped with a single warning until the file is rotated.
 - `guard_reload()` gated by `guard.allow_runtime_reload` (default `0`).
@@ -113,6 +112,7 @@ apt-get update
 '
 sudo apt-get install php8.6-guard
 ```
+
 **What the package installs:**
 
 - `guard.so` into the PHP extension directory
@@ -215,66 +215,80 @@ This is the recommended way to apply `block_all` to untrusted directories.
 
 ## Rules and Whitelist Format
 
-Both files use the same format. One rule per line:
+Both the rules file and the whitelist file use the same format. Classic two-token rules remain fully valid and behave exactly as before.
 
-```text
-<function> <args_pattern> [field=pattern ...]
+### Classic format (still supported)
+
+```
+function    args_pattern
 ```
 
-- The first two tokens keep their historic meaning: function name and POSIX Extended Regular Expression against the stringified arguments.
-- Every further token is an optional `key=value` condition. All conditions on a line are ANDed.
 - Empty lines and lines starting with `#` are ignored.
-- Pattern `*` or an empty pattern in the args position matches everything (wildcard).
-- Patterns for the args position are POSIX Extended Regular Expressions (`REG_EXTENDED | REG_NOSUB`).
-- If regcomp fails the rule is ignored and a warning is emitted.
-- A malformed or unknown condition causes the whole line to be rejected at load time, with a warning — a typo never silently widens or drops a constraint.
+- `args_pattern` is a POSIX Extended Regular Expression (`REG_EXTENDED | REG_NOSUB`).
+- Pattern `*` (or an empty pattern) matches everything (wildcard for the argument).
+- If `regcomp` fails the rule is ignored and a warning is emitted.
 
-## Supported condition fields
+Example:
 
-| Field                  | Matches								|
-|------------------------|----------------------------------------------------------------------|
-| header=<glob>		 | The whole serialized HTTP header blob				|
-| header.<Name>=<glob>	 | One specific header. <Name> is matched case-insensitively		|
-| user_agent=<glob>	 | The raw User-Agent header value					|
-| file=<glob>	         | The file the call was made from (nearest user frame)			|
-| backtrace_file=<glob>	 | The file from the nearest backtrace frame				|
-
-Additional fields are not checked unless written. A rule that constrains only `file` does not consult headers; you do not need to add `header=*` as a filler.
-
-## Wildcards and quoting
-
-- `*` as a whole value is a no-op: the condition matches anything and is ignored. This is accepted for readability, but a condition that matches everything has no effect; omitting it is cleaner.
-- Inside a value, `*` is a glob wildcard (via `fnmatch()`) and also matches `/` in paths.
-- Header names are normalized to lowercase at parse time (RFC 9110). Header values are matched case-sensitively.
-- Values may be quoted with `"..."` or `'...'` to keep spaces, `;`, `|`, and other shell metacharacters in a single token. Inside double quotes, `\"`, `\\`, `\n`, and `\t` are recognized; any other backslash sequence is kept literally so regex patterns survive unchanged.
-- A `#` at the start of a token (start of line or after whitespace, outside quotes) starts a comment running to end of line.
-
-## Examples
-
-```text
-# Legacy two-token rule, unchanged
+```
 exec        (.*)(;|\||&&|\$\(|`)(.*)
-# Constrain to a specific directory; headers are not consulted
-exec        (.*)(;|\||&&)(.*)    file=/var/www/upload/*
-# Require two specific headers
-exec        (.*)(;|\||&&)(.*)    header.User-Agent=*curl*    header.X-Requested-With=XMLHttpRequest
-# Whole header blob substring
-eval        *                    header=*internal-proxy*
-# Quoted regex containing spaces and semicolons
-exec        "(.*)(&& |\|\| |;)(.*)"    file=/var/www/app/*
-# Any function, any arguments, constrained by file
-*           *                    file=/var/www/app/*
+system      (.*)(;|\||&&|\$\(|`)(.*)
+eval        (base64_decode|eval|system|exec|passthru)
+shell_exec  .*
 ```
 
-Whitelist entries override blacklist matches for the same function and use the same syntax:
+### Extended format (field conditions)
 
-```text
-exec        *                    header.User-Agent=*internal-monitor*    file=/var/www/app/*
+Optional `field=pattern` conditions may appear after the first two tokens. All conditions on a line are **ANDed**.
+
+Grammar:
+
 ```
+function  args_pattern  [field=pattern ...]
+```
+
+- First token: function name or `*` (glob).
+- Second token: argument pattern (POSIX ERE), or `*` to skip the argument check.
+- Remaining tokens: optional conditions.
+- A value of exactly `*` is a no-op (the condition is ignored).
+- A field that is not written is not checked.
+- `*` inside a value is a glob wildcard (matches any sequence, including `/`).
+- Values may be double- or single-quoted to preserve spaces and special characters.
+
+Supported fields:
+
+| Field              | Meaning                                              |
+|--------------------|------------------------------------------------------|
+| `file`             | File the call was made from (nearest user frame)     |
+| `backtrace_file`   | File from the nearest backtrace frame               |
+| `header`           | Whole serialized HTTP header blob                   |
+| `header.<Name>`    | One specific header (name matched case-insensitively)|
+| `user_agent`       | User-Agent convenience field                        |
+
+Examples:
+
+```
+exec  (.*)  file=/var/www/upload/*
+system *    backtrace_file=*/eval/*.php
+exec  (.*)  header.User-Agent=*curl*  header.X-Requested-With=XMLHttpRequest
+exec  *     header=*internal-proxy*
+exec  "(.*)(&& |\|\| |;)(.*)"  header.User-Agent="*Mozilla*Windows*"
+```
+
+Matching semantics (for both rules and whitelist):
+
+1. Match the function name unless it is `*`.
+2. Match the argument regex unless it is `*`.
+3. For each written condition: if the pattern is exactly `*` ignore it; if the required field is missing the rule does not match; otherwise perform a glob match (`fnmatch` without `FNM_PATHNAME`).
+4. Whitelist still takes precedence over block rules.
+
+Unknown field names are a load-time parse error (so a typo cannot silently disable a constraint). Existing two-token rules load unchanged.
+
+Whitelist entries override blacklist matches for the same function (and now also for the same file/header conditions when present).
 
 ## Log Format
 
-```text
+```
 [2026-12-24 15:00:00] | 12345 | 12345-1703250000123456 | 192.168.1.100 | example.com | /index.php | GET | Mozilla/5.0 | exec | ls \| grep foo | /var/www/app.php:42 | BLOCK	(.*)(;|\||&&|\$\(|`)(.*)	@index.php:12 >> handle@/var/www/app.php:38 >> exec@/var/www/app.php:42
 ```
 

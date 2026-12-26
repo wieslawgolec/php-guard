@@ -5,8 +5,7 @@
 //
 // Header cases run through the built-in PHP web server (php -S) so headers
 // are present in the request record BEFORE the guard's request-init
-// snapshot.  No php-cgi, no new extension API, no second file: this script
-// is both the parent and the served endpoint.
+// snapshot. this script is both the parent and the served endpoint.
 //
 // Requires:
 //   -d guard.mode=block_pattern
@@ -187,7 +186,10 @@ $descriptors = array(
     1 => array('pipe', 'w'),
     2 => array('pipe', 'w'),
 );
-$cmd = array(
+
+// proc_open() takes an argv array only on PHP 7.4+.  Build a quoted
+// string command so this works on 7.0 through 8.x.
+$cmd_argv = array(
     $php_bin,
     '-d', 'extension=' . $ext_path,
     '-d', 'guard.mode=block_pattern',
@@ -199,10 +201,14 @@ $cmd = array(
     '-S', '127.0.0.1:' . $port,
     '-t', __DIR__,
 );
+$cmd_str = '';
+foreach ($cmd_argv as $a) {
+    $cmd_str .= escapeshellarg($a) . ' ';
+}
 
 $proc = false;
 try {
-    $proc = proc_open($cmd, $descriptors, $pipes);
+    $proc = proc_open($cmd_str, $descriptors, $pipes);
 } catch (Throwable $e) {
     echo "SKIP: proc_open blocked or failed: " . $e->getMessage() . "\n";
     goto summary;

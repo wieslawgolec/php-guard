@@ -248,7 +248,7 @@ function http_probe(int $port, array $headers, string $query = ''): string {
     return $body === false ? '' : trim($body);
 }
 
-function use_list_http(string $rules): void {
+function use_list_http(string $rules) {
     global $rules_path;
     file_put_contents($rules_path, $rules);
 }

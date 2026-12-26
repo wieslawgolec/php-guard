@@ -195,11 +195,17 @@ Zalecany sposób stosowania `block_all` na niezaufanych katalogach.
 
 ## Format reguł i whitelisty
 
-Jedna reguła na linię: `funkcja<TAB|spacja>wzorzec`.
+Plik reguł i plik whitelisty używają tego samego formatu. Klasyczne reguły dwutokenowe pozostają w pełni kompatybilne wstecz.
 
-- Puste linie i `#` ignorowane.
-- `*` lub pusty wzorzec = wildcard.
-- POSIX Extended Regular Expressions.
+### Format klasyczny (nadal obsługiwany)
+
+```
+funkcja    wzorzec_argumentów
+```
+
+- Puste linie i linie zaczynające się od `#` są ignorowane.
+- `wzorzec_argumentów` to POSIX Extended Regular Expression (`REG_EXTENDED | REG_NOSUB`).
+- Wzorzec `*` (lub pusty) pasuje do wszystkiego (wildcard dla argumentów).
 - Nieudany `regcomp` → ostrzeżenie, reguła ignorowana.
 
 Przykład:
@@ -211,7 +217,54 @@ eval        (base64_decode|eval|system|exec|passthru)
 shell_exec  .*
 ```
 
-Whitelist ma pierwszeństwo.
+### Format rozszerzony (warunki pól)
+
+Po pierwszych dwóch tokenach mogą pojawić się opcjonalne warunki `field=pattern`. Wszystkie warunki w linii są **AND**.
+
+Gramatyka:
+
+```
+funkcja  wzorzec_argumentów  [field=pattern ...]
+```
+
+- Pierwszy token: nazwa funkcji lub `*` (glob).
+- Drugi token: wzorzec argumentów (POSIX ERE) lub `*` aby pominąć sprawdzenie argumentów.
+- Pozostałe tokeny: opcjonalne warunki.
+- Wartość dokładnie `*` jest no-op (warunek ignorowany).
+- Pole, które nie jest zapisane, nie jest sprawdzane.
+- `*` wewnątrz wartości to glob wildcard (pasuje do dowolnej sekwencji, w tym `/`).
+- Wartości mogą być w cudzysłowach (podwójnych lub pojedynczych) aby zachować spacje i znaki specjalne.
+
+Obsługiwane pola:
+
+| Pole               | Znaczenie                                              |
+|--------------------|--------------------------------------------------------|
+| `file`             | Plik, z którego wykonano wywołanie (najbliższa ramka użytkownika) |
+| `backtrace_file`   | Plik z najbliższej ramki backtrace                     |
+| `header`           | Cały zserializowany blob nagłówków HTTP                |
+| `header.<Name>`    | Konkretny nagłówek (nazwa case-insensitive)            |
+| `user_agent`       | Pole User-Agent                                        |
+
+Przykłady:
+
+```
+exec  (.*)  file=/var/www/upload/*
+system *    backtrace_file=*/eval/*.php
+exec  (.*)  header.User-Agent=*curl*  header.X-Requested-With=XMLHttpRequest
+exec  *     header=*internal-proxy*
+exec  "(.*)(&& |\|\| |;)(.*)"  header.User-Agent="*Mozilla*Windows*"
+```
+
+Semantyka dopasowania (dla reguł i whitelisty):
+
+1. Dopasuj nazwę funkcji (chyba że `*`).
+2. Dopasuj regex argumentów (chyba że `*`).
+3. Dla każdego zapisanego warunku: jeśli wzorzec to dokładnie `*` — zignoruj; jeśli wymagane pole brakuje — brak dopasowania; w przeciwnym razie glob match (`fnmatch` bez `FNM_PATHNAME`).
+4. Whitelist nadal ma pierwszeństwo przed regułami blokującymi.
+
+Nieznane nazwy pól to błąd parsowania w czasie ładowania (literówka nie może cicho wyłączyć ograniczenia). Istniejące reguły dwutokenowe ładują się bez zmian.
+
+Wpisy whitelisty nadpisują dopasowania blacklisty dla tej samej funkcji (również gdy obecne są warunki file/header).
 
 ## Format logu
 

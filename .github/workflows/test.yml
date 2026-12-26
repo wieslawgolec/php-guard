@@ -327,7 +327,22 @@ jobs:
                 tests/test_block_pattern_bypass.php
           RC_BYPASS=$?
 
-          echo "=== Result: LOG=$RC_LOG BA=$RC_BA BP=$RC_BP EMPTY=$RC_EMPTY RL=$RC_RL NONE=$RC_NONE DIS=$RC_DIS POL=$RC_POL SYM=$RC_SYM ESC=$RC_ESC DEF=$RC_DEF OWNM=$RC_OWNM OWNW=$RC_OWNW ALLOW=$RC_ALLOW BYPASS=$RC_BYPASS ==="
+          # ---- guard_list field matching (in-process + php -S headers) ----
+          : > /tmp/php-guard-rules-fields.txt
+          : > /tmp/php-guard-whitelist-fields.txt
+
+          run_with_gdb "guard_list field matching" \
+            php $EXT -d guard.mode=block_pattern \
+                $OWN \
+                -d guard.allow_runtime_reload=1 \
+                -d guard.empty_rules_action=block \
+                -d guard.rules_file=/tmp/php-guard-rules-fields.txt \
+                -d guard.whitelist_file=/tmp/php-guard-whitelist-fields.txt \
+                -d guard.log_file=/tmp/php-guard-fields.log \
+                tests/test_guard_list_fields.php
+          RC_FIELDS=$?
+
+          echo "=== Result: LOG=$RC_LOG BA=$RC_BA BP=$RC_BP EMPTY=$RC_EMPTY RL=$RC_RL NONE=$RC_NONE DIS=$RC_DIS POL=$RC_POL SYM=$RC_SYM ESC=$RC_ESC DEF=$RC_DEF OWNM=$RC_OWNM OWNW=$RC_OWNW ALLOW=$RC_ALLOW BYPASS=$RC_BYPASS FIELDS=$RC_FIELDS ==="
           [ $RC_LOG   -eq 0 ] && \
           [ $RC_BA    -eq 0 ] && \
           [ $RC_BP    -eq 0 ] && \
@@ -342,7 +357,8 @@ jobs:
           [ $RC_OWNM  -eq 0 ] && \
           [ $RC_OWNW  -eq 0 ] && \
           [ $RC_ALLOW  -eq 0 ] && \
-          [ $RC_BYPASS -eq 0 ]
+          [ $RC_BYPASS -eq 0 ] && \
+          [ $RC_FIELDS -eq 0 ]
 
       - name: Memory check (valgrind, guard-only leaks)
         run: |

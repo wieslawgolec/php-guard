@@ -215,14 +215,20 @@ This is the recommended way to apply `block_all` to untrusted directories.
 
 ## Rules and Whitelist Format
 
-Both files use the same format: one rule per line, `function<TAB|space>pattern`.
+Both the rules file and the whitelist file use the same format. Classic two-token rules remain fully valid and behave exactly as before.
+
+### Classic format (still supported)
+
+```
+function    args_pattern
+```
 
 - Empty lines and lines starting with `#` are ignored.
-- Pattern `*` or an empty pattern matches everything (wildcard).
-- Patterns are POSIX Extended Regular Expressions (`REG_EXTENDED | REG_NOSUB`).
+- `args_pattern` is a POSIX Extended Regular Expression (`REG_EXTENDED | REG_NOSUB`).
+- Pattern `*` (or an empty pattern) matches everything (wildcard for the argument).
 - If `regcomp` fails the rule is ignored and a warning is emitted.
 
-Example `rules.conf`:
+Example:
 
 ```
 exec        (.*)(;|\||&&|\$\(|`)(.*)
@@ -231,7 +237,54 @@ eval        (base64_decode|eval|system|exec|passthru)
 shell_exec  .*
 ```
 
-Whitelist entries override blacklist matches for the same function.
+### Extended format (field conditions)
+
+Optional `field=pattern` conditions may appear after the first two tokens. All conditions on a line are **ANDed**.
+
+Grammar:
+
+```
+function  args_pattern  [field=pattern ...]
+```
+
+- First token: function name or `*` (glob).
+- Second token: argument pattern (POSIX ERE), or `*` to skip the argument check.
+- Remaining tokens: optional conditions.
+- A value of exactly `*` is a no-op (the condition is ignored).
+- A field that is not written is not checked.
+- `*` inside a value is a glob wildcard (matches any sequence, including `/`).
+- Values may be double- or single-quoted to preserve spaces and special characters.
+
+Supported fields:
+
+| Field              | Meaning                                              |
+|--------------------|------------------------------------------------------|
+| `file`             | File the call was made from (nearest user frame)     |
+| `backtrace_file`   | File from the nearest backtrace frame               |
+| `header`           | Whole serialized HTTP header blob                   |
+| `header.<Name>`    | One specific header (name matched case-insensitively)|
+| `user_agent`       | User-Agent convenience field                        |
+
+Examples:
+
+```
+exec  (.*)  file=/var/www/upload/*
+system *    backtrace_file=*/eval/*.php
+exec  (.*)  header.User-Agent=*curl*  header.X-Requested-With=XMLHttpRequest
+exec  *     header=*internal-proxy*
+exec  "(.*)(&& |\|\| |;)(.*)"  header.User-Agent="*Mozilla*Windows*"
+```
+
+Matching semantics (for both rules and whitelist):
+
+1. Match the function name unless it is `*`.
+2. Match the argument regex unless it is `*`.
+3. For each written condition: if the pattern is exactly `*` ignore it; if the required field is missing the rule does not match; otherwise perform a glob match (`fnmatch` without `FNM_PATHNAME`).
+4. Whitelist still takes precedence over block rules.
+
+Unknown field names are a load-time parse error (so a typo cannot silently disable a constraint). Existing two-token rules load unchanged.
+
+Whitelist entries override blacklist matches for the same function (and now also for the same file/header conditions when present).
 
 ## Log Format
 

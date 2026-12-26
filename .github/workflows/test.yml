@@ -327,7 +327,7 @@ jobs:
                 tests/test_block_pattern_bypass.php
           RC_BYPASS=$?
 
-          # ---- guard_list field matching (file/backtrace/header, *) ----
+          # ---- guard_list field matching (in-process + php -S headers) ----
           : > /tmp/php-guard-rules-fields.txt
           : > /tmp/php-guard-whitelist-fields.txt
 

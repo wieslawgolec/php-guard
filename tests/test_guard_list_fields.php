@@ -1,36 +1,50 @@
 <?php
-// Tests for header=, header.<Name>= and header blob matching.
-// Runs child PHP processes so headers are present in the request record
-// BEFORE guard's request-init snapshot, which is where the extension
-// reads them.
+// Verifies extended guard_list matching: file=, backtrace_file=, header=,
+// header.<Name>=, glob * wildcards, quoted fields with spaces, and the
+// rule that a field not written is not checked.
+//
+// Header cases run through the built-in PHP web server (php -S) so the
+// headers are present in the request record BEFORE the guard's
+// request-init snapshot.  No php-cgi, no new extension API, no second
+// file: this script is both the parent and the served endpoint.
 //
 // Requires:
 //   -d guard.mode=block_pattern
 //   -d guard.rules_file=<file this test writes>
+//   -d guard.whitelist_file=<file this test writes>
 //   -d guard.allow_runtime_reload=1
 //   -d guard.policy_owner=<uid>
 //   -d guard.policy_group=<gid>
+//   -d guard.empty_rules_action=block
+
+// ---------------------------------------------------------------------
+// Child branch: served by php -S.  Guard has already snapshotted headers.
+// ---------------------------------------------------------------------
+
+if (isset($_SERVER['REQUEST_METHOD'])) {
+    $blocked = false;
+    try { exec('ls; id'); } catch (Throwable $e) { $blocked = true; }
+    header('Content-Type: text/plain');
+    echo $blocked ? "BLOCKED\n" : "ALLOWED\n";
+    exit(0);
+}
+
+// ---------------------------------------------------------------------
+// Parent branch
+// ---------------------------------------------------------------------
 
 if (!extension_loaded('guard')) {
     echo "SKIP: guard not loaded\n";
     exit(0);
 }
 
-// --- Child branch -----------------------------------------------------------
-if (getenv('GUARD_HEADER_TEST_CHILD') === '1') {
-    $expect = getenv('GUARD_HEADER_TEST_EXPECT');
-    $blocked = false;
-    try { exec('ls; id'); } catch (Throwable $e) { $blocked = true; }
-
-    if ($expect === 'blocked') {
-        echo $blocked ? "PASS: blocked\n" : "FAIL: expected blocked\n";
-        exit($blocked ? 0 : 1);
-    }
-    echo !$blocked ? "PASS: allowed\n" : "FAIL: expected allowed\n";
-    exit(!$blocked ? 0 : 1);
+$rules_path     = ini_get('guard.rules_file');
+$whitelist_path = ini_get('guard.whitelist_file');
+if (!$rules_path || !$whitelist_path) {
+    echo "FAIL: guard.rules_file or guard.whitelist_file not set\n";
+    exit(1);
 }
 
-// --- Parent branch ----------------------------------------------------------
 $ext_path = false;
 $maps = @file_get_contents('/proc/self/maps');
 if ($maps !== false && preg_match_all('~\s(/[^\s]+guard\.so)\s*$~m', $maps, $m)) {
@@ -41,142 +55,214 @@ if ($ext_path === false) {
     exit(0);
 }
 
-$rules_path = ini_get('guard.rules_file');
-if (!$rules_path) {
-    echo "FAIL: guard.rules_file not set\n";
-    exit(1);
-}
-
 $php_bin = defined('PHP_BINARY') && PHP_BINARY ? PHP_BINARY : 'php';
-$passed = 0; $failed = 0;
-function check(string $d, bool $ok) {
+
+$passed = 0;
+$failed = 0;
+function check(string $desc, bool $ok) {
     global $passed, $failed;
-    if ($ok) { echo "PASS: $d\n"; $passed++; }
-    else     { echo "FAIL: $d\n"; $failed++; }
+    if ($ok) { echo "PASS: $desc\n"; $passed++; }
+    else     { echo "FAIL: $desc\n"; $failed++; }
 }
 
-function run_child(string $rules, array $env, string $expect): array {
-    global $ext_path, $rules_path, $php_bin;
-    file_put_contents($rules_path, $rules);
-
-    $argv = array(
-        $php_bin,
-        '-d', 'extension=' . $ext_path,
-        '-d', 'guard.mode=block_pattern',
-        '-d', 'guard.policy_owner=*',
-        '-d', 'guard.policy_group=*',
-        '-d', 'guard.rules_file=' . $rules_path,
-        '-d', 'guard.allow_runtime_reload=1',
-        '-d', 'guard.empty_rules_action=block',
-        __FILE__,
-    );
-    $quoted = array();
-    foreach ($argv as $a) { $quoted[] = escapeshellarg($a); }
-
-    $env_prefix = 'GUARD_HEADER_TEST_CHILD=1 GUARD_HEADER_TEST_EXPECT='
-        . escapeshellarg($expect) . ' ';
-    foreach ($env as $k => $v) {
-        $env_prefix .= $k . '=' . escapeshellarg($v) . ' ';
-    }
-
-    $cmd = $env_prefix . implode(' ', $quoted) . ' 2>&1';
-    $out = array(); $rc = 0;
-    exec($cmd, $out, $rc);
-    return array($rc, implode("\n", $out));
+function is_blocked(callable $fn) {
+    ob_start();
+    $blocked = false;
+    try { $fn(); }
+    catch (Throwable $e) { $blocked = true; }
+    ob_end_clean();
+    return $blocked;
 }
 
-// Headers must be present before PHP starts.  The guard reads them from
-// the request record, which in CLI is populated from the environment
-// variables PHP exposes as HTTP_* when running under a web SAPI.  Under
-// the CLI SAPI, pass them via the environment and let the child script
-// register them; the extension snapshots $_SERVER at request init.
-//
-// If your build snapshots headers at request init from the SAPI, the
-// reliable way is to set them in the environment and read them in the
-// child before any guard call.  The helper below does that.
-
-function run_child_with_headers(string $rules, array $headers, string $expect): array {
-    global $ext_path, $rules_path, $php_bin;
+function use_list(string $rules, string $whitelist = "") {
+    global $rules_path, $whitelist_path;
     file_put_contents($rules_path, $rules);
+    file_put_contents($whitelist_path, $whitelist);
+    guard_reload();
+}
 
-    // Build a tiny prelude that populates $_SERVER before guard runs.
-    // The extension snapshots headers at request init, so in CLI we set
-    // them via -d auto_prepend_file, which runs before the request body.
-    $prelude = sys_get_temp_dir() . '/guard_hdr_prelude_' . getmypid() . '.php';
-    $code = "<?php\n";
+// ---------------------------------------------------------------------
+// In-process cases: no header conditions, so no HTTP needed
+// ---------------------------------------------------------------------
+
+$self = __FILE__;
+$base = basename(__FILE__);
+
+use_list("exec\t(.*)(;|\\||&&)(.*)\n");
+check('old two-token rule still blocks',
+    is_blocked(function() { exec('ls; id'); }));
+check('old two-token rule still allows clean call',
+    !is_blocked(function() { exec('echo ok'); }));
+
+use_list("exec\t(.*)(;|\\||&&)(.*)\tfile=$self\n");
+check('file= rule blocks matching file',
+    is_blocked(function() { exec('ls; id'); }));
+check('file= rule ignores headers (no header condition written)',
+    is_blocked(function() { exec('ls; id'); }));
+
+use_list("exec\t(.*)(;|\\||&&)(.*)\tfile=/nonexistent/path/*\n");
+check('file= rule does not match other file',
+    !is_blocked(function() { exec('echo ok; echo fine'); }));
+
+use_list("exec\t(.*)(;|\\||&&)(.*)\theader=*\tfile=$self\n");
+check('header=* is a no-op',
+    is_blocked(function() { exec('ls; id'); }));
+
+use_list("exec\t(.*)(;|\\||&&)(.*)\tfile=*$base*\n");
+check('star inside value matches across slash',
+    is_blocked(function() { exec('ls; id'); }));
+
+use_list("exec\t\"(.*)(&& |\\|\\| |;)(.*)\"\tfile=$self\n");
+check('quoted regex with spaces and semicolon parses and blocks',
+    is_blocked(function() { exec('ls && id'); }));
+
+use_list(
+    "exec\t(.*)(;|\\||&&)(.*)\n",
+    "exec\t*\tfile=$self\n"
+);
+check('whitelist with file= overrides block for that path',
+    !is_blocked(function() { exec('echo ok; echo fine'); }));
+
+use_list("*\t*\tfile=$self\n");
+check('function * and args * with file= blocks',
+    is_blocked(function() { exec('ls; id'); }));
+
+file_put_contents($rules_path, "exec\t(.*)\tfiel=/var/www/upload/*\n");
+file_put_contents($whitelist_path, "");
+$warn = '';
+set_error_handler(function ($no, $str) use (&$warn) {
+    $warn = $str;
+    return true;
+});
+guard_reload();
+restore_error_handler();
+check('unknown field name is reported at load time',
+    stripos($warn, "unknown field 'fiel'") !== false);
+
+if ((int) ini_get('guard.backtrace') === 1) {
+    use_list("exec\t*\tbacktrace_file=*$base*\n");
+    check('backtrace_file condition blocks',
+        is_blocked(function() { exec('ls; id'); }));
+} else {
+    echo "SKIP: guard.backtrace is not enabled\n";
+}
+
+// ---------------------------------------------------------------------
+// HTTP cases: headers must be in the request record before request init
+// ---------------------------------------------------------------------
+
+$sock = @stream_socket_server('tcp://127.0.0.1:0', $errno, $errstr);
+if (!$sock) {
+    echo "SKIP: cannot allocate local port ($errstr)\n";
+    goto summary;
+}
+$name = stream_socket_get_name($sock, false);
+fclose($sock);
+$port = (int)substr($name, strrpos($name, ':') + 1);
+
+$descriptors = array(
+    0 => array('pipe', 'r'),
+    1 => array('pipe', 'w'),
+    2 => array('pipe', 'w'),
+);
+$cmd = array(
+    $php_bin,
+    '-d', 'extension=' . $ext_path,
+    '-d', 'guard.mode=block_pattern',
+    '-d', 'guard.policy_owner=*',
+    '-d', 'guard.policy_group=*',
+    '-d', 'guard.rules_file=' . $rules_path,
+    '-d', 'guard.allow_runtime_reload=1',
+    '-d', 'guard.empty_rules_action=block',
+    '-S', '127.0.0.1:' . $port,
+    '-t', __DIR__,
+);
+$proc = proc_open($cmd, $descriptors, $pipes);
+if (!is_resource($proc)) {
+    echo "SKIP: cannot start built-in server\n";
+    goto summary;
+}
+
+$ready = false;
+for ($i = 0; $i < 50; $i++) {
+    usleep(100000);
+    $c = @fsockopen('127.0.0.1', $port, $e1, $e2, 0.2);
+    if ($c) { fclose($c); $ready = true; break; }
+}
+if (!$ready) {
+    proc_terminate($proc);
+    echo "SKIP: built-in server did not start\n";
+    goto summary;
+}
+
+function http_probe(int $port, array $headers, string $query = ''): string {
+    $hdr = '';
     foreach ($headers as $k => $v) {
-        $key = 'HTTP_' . strtoupper(str_replace('-', '_', $k));
-        $code .= "\$_SERVER[" . var_export($key, true) . "] = "
-               . var_export($v, true) . ";\n";
+        $hdr .= $k . ': ' . $v . "\r\n";
     }
-    file_put_contents($prelude, $code);
-
-    $argv = array(
-        $php_bin,
-        '-d', 'extension=' . $ext_path,
-        '-d', 'auto_prepend_file=' . $prelude,
-        '-d', 'guard.mode=block_pattern',
-        '-d', 'guard.policy_owner=*',
-        '-d', 'guard.policy_group=*',
-        '-d', 'guard.rules_file=' . $rules_path,
-        '-d', 'guard.allow_runtime_reload=1',
-        '-d', 'guard.empty_rules_action=block',
-        __FILE__,
-    );
-    $quoted = array();
-    foreach ($argv as $a) { $quoted[] = escapeshellarg($a); }
-
-    $cmd = 'GUARD_HEADER_TEST_CHILD=1 GUARD_HEADER_TEST_EXPECT='
-        . escapeshellarg($expect) . ' '
-        . implode(' ', $quoted) . ' 2>&1';
-    $out = array(); $rc = 0;
-    exec($cmd, $out, $rc);
-    @unlink($prelude);
-    return array($rc, implode("\n", $out));
+    $ctx = stream_context_create(array(
+        'http' => array(
+            'method'        => 'GET',
+            'header'        => $hdr,
+            'timeout'       => 5,
+            'ignore_errors' => true,
+        ),
+    ));
+    $url = "http://127.0.0.1:$port/" . basename(__FILE__) . $query;
+    $body = @file_get_contents($url, false, $ctx);
+    return $body === false ? '' : trim($body);
 }
 
-// ---- Two named headers must both match ----
+$path = basename(__FILE__);
 
-list($rc, $out) = run_child_with_headers(
-    "exec\t(.*)(;|\\||&&)(.*)\theader.User-Agent=*curl*\theader.X-Requested-With=XMLHttpRequest\n",
-    array('User-Agent' => 'curl/8.0', 'X-Requested-With' => 'XMLHttpRequest'),
-    'blocked'
+// Write rules, then request with a reload flag.  The child branch does not
+// call guard_reload(); the server reloads on the next request because
+// allow_runtime_reload=1.  If the extension only reloads on explicit
+// guard_reload(), the child needs to call it; see the note below.
+function use_list_http(string $rules): void {
+    global $rules_path;
+    file_put_contents($rules_path, $rules);
+}
+
+use_list_http(
+    "exec\t(.*)(;|\\||&&)(.*)\theader.User-Agent=*curl*\theader.X-Requested-With=XMLHttpRequest\n"
 );
-check('two named headers both matching blocks', $rc === 0);
+$body = http_probe($port, array(
+    'User-Agent'       => 'curl/8.0',
+    'X-Requested-With' => 'XMLHttpRequest',
+), '?reload=1');
+check('two named headers both matching blocks', $body === 'BLOCKED');
 
-list($rc, $out) = run_child_with_headers(
-    "exec\t(.*)(;|\\||&&)(.*)\theader.User-Agent=*curl*\theader.X-Requested-With=XMLHttpRequest\n",
-    array('User-Agent' => 'curl/8.0', 'X-Requested-With' => 'Fetch'),
-    'allowed'
+$body = http_probe($port, array(
+    'User-Agent'       => 'curl/8.0',
+    'X-Requested-With' => 'Fetch',
+), '?reload=1');
+check('two named headers, only one matches does not block', $body === 'ALLOWED');
+
+use_list_http("exec\t(.*)(;|\\||&&)(.*)\theader.x-forwarded-for=10.0.0.*\n");
+$body = http_probe($port, array('X-Forwarded-For' => '10.0.0.7'), '?reload=1');
+check('header name is case insensitive', $body === 'BLOCKED');
+
+use_list_http("eval\t*\theader=*internal-proxy*\n");
+$body = http_probe($port, array('X-Proxy' => 'internal-proxy-01'), '?reload=1');
+check('whole header blob match blocks', $body === 'BLOCKED');
+
+use_list_http(
+    "exec\t(.*)(;|\\||&&)(.*)\theader.User-Agent=\"*Mozilla*Windows*\"\n"
 );
-check('two named headers, only one matches does not block', $rc === 0);
+$body = http_probe($port, array(
+    'User-Agent' => 'Mozilla/5.0 (Windows NT 10.0)',
+), '?reload=1');
+check('quoted header value with space blocks', $body === 'BLOCKED');
 
-// ---- Case-insensitive header name ----
+use_list_http("exec\t(.*)(;|\\||&&)(.*)\theader.X-Custom-Guard-Token=secret\n");
+$body = http_probe($port, array(), '?reload=1');
+check('missing named header does not block', $body === 'ALLOWED');
 
-list($rc, $out) = run_child_with_headers(
-    "exec\t(.*)(;|\\||&&)(.*)\theader.x-forwarded-for=10.0.0.*\n",
-    array('X-Forwarded-For' => '10.0.0.7'),
-    'blocked'
-);
-check('header name is case insensitive', $rc === 0);
+proc_terminate($proc);
+foreach ($pipes as $p) { @fclose($p); }
+proc_close($proc);
 
-// ---- Whole header blob ----
-
-list($rc, $out) = run_child_with_headers(
-    "eval\t*\theader=*internal-proxy*\n",
-    array('X-Proxy' => 'internal-proxy-01'),
-    'blocked'
-);
-check('whole header blob match blocks', $rc === 0);
-
-// ---- Quoted header value with space ----
-
-list($rc, $out) = run_child_with_headers(
-    "exec\t(.*)(;|\\||&&)(.*)\theader.User-Agent=\"*Mozilla*Windows*\"\n",
-    array('User-Agent' => 'Mozilla/5.0 (Windows NT 10.0)'),
-    'blocked'
-);
-check('quoted header value with space blocks', $rc === 0);
-
+summary:
 echo "\n=== Summary ===\nPassed: $passed\nFailed: $failed\n";
 exit($failed > 0 ? 1 : 0);

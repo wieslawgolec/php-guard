@@ -5,7 +5,8 @@
 //
 // Header cases run through the built-in PHP web server (php -S) so headers
 // are present in the request record BEFORE the guard's request-init
-// snapshot. this script is both the parent and the served endpoint.
+// snapshot.  No php-cgi, no new extension API, no second file: this script
+// is both the parent and the served endpoint.
 //
 // Requires:
 //   -d guard.mode=block_pattern
@@ -24,8 +25,17 @@ if (isset($_SERVER['REQUEST_METHOD'])) {
     if (isset($_GET['reload']) && function_exists('guard_reload')) {
         guard_reload();
     }
+    $fn = isset($_GET['fn']) ? $_GET['fn'] : 'exec';
     $blocked = false;
-    try { exec('ls; id'); } catch (Throwable $e) { $blocked = true; }
+    try {
+        if ($fn === 'eval') {
+            eval('1;');
+        } else {
+            exec('ls; id');
+        }
+    } catch (Throwable $e) {
+        $blocked = true;
+    }
     header('Content-Type: text/plain');
     echo $blocked ? "BLOCKED\n" : "ALLOWED\n";
     exit(0);
@@ -243,21 +253,21 @@ use_list_http(
 $body = http_probe($port, array(
     'User-Agent'       => 'curl/8.0',
     'X-Requested-With' => 'XMLHttpRequest',
-), '?reload=1');
+), '?reload=1&fn=exec');
 check('two named headers both matching blocks', $body === 'BLOCKED');
 
 $body = http_probe($port, array(
     'User-Agent'       => 'curl/8.0',
     'X-Requested-With' => 'Fetch',
-), '?reload=1');
+), '?reload=1&fn=exec');
 check('two named headers, only one matches does not block', $body === 'ALLOWED');
 
 use_list_http("exec\t(.*)(;|\\||&&)(.*)\theader.x-forwarded-for=10.0.0.*\n");
-$body = http_probe($port, array('X-Forwarded-For' => '10.0.0.7'), '?reload=1');
+$body = http_probe($port, array('X-Forwarded-For' => '10.0.0.7'), '?reload=1&fn=exec');
 check('header name is case insensitive', $body === 'BLOCKED');
 
 use_list_http("eval\t*\theader=*internal-proxy*\n");
-$body = http_probe($port, array('X-Proxy' => 'internal-proxy-01'), '?reload=1');
+$body = http_probe($port, array('X-Proxy' => 'internal-proxy-01'), '?reload=1&fn=eval');
 check('whole header blob match blocks', $body === 'BLOCKED');
 
 use_list_http(
@@ -265,11 +275,11 @@ use_list_http(
 );
 $body = http_probe($port, array(
     'User-Agent' => 'Mozilla/5.0 (Windows NT 10.0)',
-), '?reload=1');
+), '?reload=1&fn=exec');
 check('quoted header value with space blocks', $body === 'BLOCKED');
 
 use_list_http("exec\t(.*)(;|\\||&&)(.*)\theader.X-Custom-Guard-Token=secret\n");
-$body = http_probe($port, array(), '?reload=1');
+$body = http_probe($port, array(), '?reload=1&fn=exec');
 check('missing named header does not block', $body === 'ALLOWED');
 
 proc_terminate($proc);

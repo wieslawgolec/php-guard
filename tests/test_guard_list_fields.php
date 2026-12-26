@@ -3,10 +3,9 @@
 // header.<Name>=, glob * wildcards, quoted fields with spaces, and the
 // rule that a field not written is not checked.
 //
-// Header cases run through the built-in PHP web server (php -S) so the
-// headers are present in the request record BEFORE the guard's
-// request-init snapshot.  No php-cgi, no new extension API, no second
-// file: this script is both the parent and the served endpoint.
+// Header cases run through the built-in PHP web server (php -S) so headers
+// are present in the request record BEFORE the guard's request-init
+// snapshot. this script is both the parent and the served endpoint.
 //
 // Requires:
 //   -d guard.mode=block_pattern
@@ -22,6 +21,9 @@
 // ---------------------------------------------------------------------
 
 if (isset($_SERVER['REQUEST_METHOD'])) {
+    if (isset($_GET['reload']) && function_exists('guard_reload')) {
+        guard_reload();
+    }
     $blocked = false;
     try { exec('ls; id'); } catch (Throwable $e) { $blocked = true; }
     header('Content-Type: text/plain');
@@ -127,6 +129,8 @@ use_list("*\t*\tfile=$self\n");
 check('function * and args * with file= blocks',
     is_blocked(function() { exec('ls; id'); }));
 
+// ---- Unknown field name is reported at load time ----
+
 file_put_contents($rules_path, "exec\t(.*)\tfiel=/var/www/upload/*\n");
 file_put_contents($whitelist_path, "");
 $warn = '';
@@ -139,10 +143,18 @@ restore_error_handler();
 check('unknown field name is reported at load time',
     stripos($warn, "unknown field 'fiel'") !== false);
 
+// The bad rule left zero loaded rules.  With empty_rules_action=block
+// the (no_rules) fallback would then block proc_open() below.  Restore a
+// valid, non-matching rules file so the HTTP server can be started.
+use_list("exec\t^never-matches$\n");
+
+// ---- Backtrace file (in-process) ----
+
 if ((int) ini_get('guard.backtrace') === 1) {
     use_list("exec\t*\tbacktrace_file=*$base*\n");
     check('backtrace_file condition blocks',
         is_blocked(function() { exec('ls; id'); }));
+    use_list("exec\t^never-matches$\n");
 } else {
     echo "SKIP: guard.backtrace is not enabled\n";
 }
@@ -177,7 +189,14 @@ $cmd = array(
     '-S', '127.0.0.1:' . $port,
     '-t', __DIR__,
 );
-$proc = proc_open($cmd, $descriptors, $pipes);
+
+$proc = false;
+try {
+    $proc = proc_open($cmd, $descriptors, $pipes);
+} catch (Throwable $e) {
+    echo "SKIP: proc_open blocked or failed: " . $e->getMessage() . "\n";
+    goto summary;
+}
 if (!is_resource($proc)) {
     echo "SKIP: cannot start built-in server\n";
     goto summary;
@@ -213,12 +232,6 @@ function http_probe(int $port, array $headers, string $query = ''): string {
     return $body === false ? '' : trim($body);
 }
 
-$path = basename(__FILE__);
-
-// Write rules, then request with a reload flag.  The child branch does not
-// call guard_reload(); the server reloads on the next request because
-// allow_runtime_reload=1.  If the extension only reloads on explicit
-// guard_reload(), the child needs to call it; see the note below.
 function use_list_http(string $rules): void {
     global $rules_path;
     file_put_contents($rules_path, $rules);

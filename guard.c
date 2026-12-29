@@ -2159,6 +2159,75 @@ static void guard_rule_set(char **slot, const char *s)
     *slot = copy;
 }
 
+/* Scan the loaded rules for func_name/args_str.  Caller must hold
+ * GUARD_LOCK().  Returns 1 when a blocking rule matched.  rule_out (may be
+ * NULL) receives the rule text to report: the blocking pattern when a
+ * blocking rule matched, else the first matching action=log rule's
+ * pattern, else the empty string the caller pre-set.  Shared by the
+ * block_pattern verdict and the mode=log classification so both channels
+ * report the same rule text for the same call. */
+static int guard_scan_rules(const char *func_name, const char *args_str,
+                            guard_match_ctx *ctx, char **rule_out)
+{
+    int blocked = 0;
+    char *log_rule = NULL;   /* first matched action=log rule text */
+
+    if (by_func_hash_valid) {
+        rule_indices *ri = zend_hash_str_find_ptr(&by_func_hash,
+                                                  func_name, strlen(func_name));
+        if (ri) {
+            for (int i = 0; i < ri->count; i++) {
+                int idx = ri->indices[i];
+                if (idx < 0 || idx >= rules_count) continue;
+                guard_rule *r = &rules[idx];
+                if (guard_rule_matches(r, args_str, ctx)) {
+                    if (r->action_log) {
+                        if (!log_rule) {
+                            log_rule = strdup(r->pattern ?
+                                              r->pattern : "");
+                        }
+                        continue;   /* fail-safe: keep scanning; a matching
+                                     * blocking rule still blocks below. */
+                    }
+                    guard_rule_set(rule_out, r->pattern);
+                    blocked = 1;
+                    break;
+                }
+            }
+        }
+    } else {
+        for (int i = 0; i < rules_count; i++) {
+             if (strcmp(rules[i].function_name, func_name) != 0 &&
+                 strcmp(rules[i].function_name, "*") != 0) {
+                 continue;
+             }
+            if (guard_rule_matches(&rules[i], args_str, ctx)) {
+                if (rules[i].action_log) {
+                    if (!log_rule) {
+                        log_rule = strdup(rules[i].pattern ?
+                                          rules[i].pattern : "");
+                    }
+                    continue;       /* same fail-safe ordering */
+                }
+                guard_rule_set(rule_out, rules[i].pattern);
+                blocked = 1;
+                break;
+            }
+        }
+    }
+
+    /* action=log downgrades only when nothing blocking matched: a
+     * blocking rule wins regardless of file order.  The matched log
+     * rule's text is reported so the operator sees the staged decision. */
+    if (!blocked && log_rule) {
+        guard_rule_set(rule_out, log_rule);
+    }
+    if (log_rule) {
+        free(log_rule);
+    }
+    return blocked;
+}
+
 static int guard_check_block(const char *func_name, const char *args_str,
                                 char **matched_rule,
                                 guard_match_ctx *ctx)
@@ -2170,7 +2239,25 @@ static int guard_check_block(const char *func_name, const char *args_str,
     /* none / disabled — completely skip all checking and logging decisions */
     if (mode == GUARD_MODE_NONE) return 0;
 
-    if (mode == GUARD_MODE_LOG) return 0;
+    if (mode == GUARD_MODE_LOG) {
+        /* Log mode never blocks.  The call is still classified against the
+         * whitelist and the rules so the LOG line records WHY it passed:
+         * "(whitelist)", the matched rule pattern (including rules that
+         * would block in block_pattern mode), or empty when nothing
+         * matched.  The WeCom notifier's LOG_HIT_FILTER builds on this. */
+        GUARD_LOCK();
+        if (guard_whitelist_allows(func_name, args_str, ctx)) {
+            guard_rule_set(matched_rule, "(whitelist)");
+            GUARD_UNLOCK();
+            return 0;
+        }
+        /* The verdict is irrelevant here — log mode never blocks — but the
+         * rule text (blocking pattern or action=log match) goes into the
+         * LOG line. */
+        guard_scan_rules(func_name, args_str, ctx, matched_rule);
+        GUARD_UNLOCK();
+        return 0;
+    }
     if (mode == GUARD_MODE_BLOCK_ALL) {
         GUARD_LOCK();
         int wl = guard_whitelist_allows(func_name, args_str, ctx);
@@ -2209,62 +2296,8 @@ static int guard_check_block(const char *func_name, const char *args_str,
         return 0;
     }
 
-    int blocked = 0;
-    char *log_rule = NULL;   /* first matched action=log rule text */
+    int blocked = guard_scan_rules(func_name, args_str, ctx, matched_rule);
 
-    if (by_func_hash_valid) {
-        rule_indices *ri = zend_hash_str_find_ptr(&by_func_hash,
-                                                  func_name, strlen(func_name));
-        if (ri) {
-            for (int i = 0; i < ri->count; i++) {
-                int idx = ri->indices[i];
-                if (idx < 0 || idx >= rules_count) continue;
-                guard_rule *r = &rules[idx];
-                if (guard_rule_matches(r, args_str, ctx)) {
-                    if (r->action_log) {
-                        if (!log_rule) {
-                            log_rule = strdup(r->pattern ?
-                                              r->pattern : "");
-                        }
-                        continue;   /* fail-safe: keep scanning; a matching
-                                     * blocking rule still blocks below. */
-                    }
-                    guard_rule_set(matched_rule, r->pattern);
-                    blocked = 1;
-                    break;
-                }
-            }
-        }
-    } else {
-        for (int i = 0; i < rules_count; i++) {
-             if (strcmp(rules[i].function_name, func_name) != 0 &&
-                 strcmp(rules[i].function_name, "*") != 0) {
-                 continue;
-             }
-            if (guard_rule_matches(&rules[i], args_str, ctx)) {
-                if (rules[i].action_log) {
-                    if (!log_rule) {
-                        log_rule = strdup(rules[i].pattern ?
-                                          rules[i].pattern : "");
-                    }
-                    continue;       /* same fail-safe ordering */
-                }
-                guard_rule_set(matched_rule, rules[i].pattern);
-                blocked = 1;
-                break;
-            }
-        }
-    }
-
-    /* action=log downgrades only when nothing blocking matched: a
-     * blocking rule wins regardless of file order.  The matched log
-     * rule's text is reported so the operator sees the staged decision. */
-    if (!blocked && log_rule) {
-        guard_rule_set(matched_rule, log_rule);
-    }
-    if (log_rule) {
-        free(log_rule);
-    }
     GUARD_UNLOCK();
     return blocked;
 }
@@ -3321,9 +3354,19 @@ static void guard_hook_generic(
     }
 
     if (logonly) {
-        /* Visibility only: record the call and pass it through untouched. */
-        guard_write_log(GUARD_G(log_file), "LOG", "", func_name,
+        /* Visibility only: record the call and pass it through untouched.
+         * The call is still classified (whitelist / matched rule) so the
+         * LOG line explains why it passed; the verdict is discarded — a
+         * log-only hook never blocks, in any mode. */
+        char *rule = NULL;
+        guard_match_ctx ctx;
+        guard_ctx_init(&ctx, execute_data, NULL);
+        guard_check_block(func_name, args_str, &rule, &ctx);
+        guard_write_log(GUARD_G(log_file), "LOG", rule, func_name,
                         args_str, execute_data, NULL, 0);
+        if (rule) {
+            free(rule);
+        }
         if (args.s) {
             zend_string_release(args.s);
         }

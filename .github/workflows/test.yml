@@ -170,6 +170,20 @@ jobs:
                 tests/test_log_mode.php
           RC_LOG=$?
 
+          # ---- LOG mode hit classification (whitelist / rule / none) ----
+          : > /tmp/php-guard-rules-loghit.txt
+          : > /tmp/php-guard-whitelist-loghit.txt
+
+          run_with_gdb "LOG mode hit classification" \
+            php $EXT -d guard.mode=log \
+                $OWN \
+                -d guard.allow_runtime_reload=1 \
+                -d guard.rules_file=/tmp/php-guard-rules-loghit.txt \
+                -d guard.whitelist_file=/tmp/php-guard-whitelist-loghit.txt \
+                -d guard.log_file=/tmp/php-guard-loghit.log \
+                tests/test_log_hit_classification.php
+          RC_LOGHIT=$?
+
           # ---- BLOCK_ALL ----
           run_with_gdb "BLOCK_ALL mode" \
             php $EXT -d guard.mode=block_all \
@@ -461,8 +475,9 @@ jobs:
                 tests/test_syslog_channel.php
           RC_SYSLOG=$?
 
-          echo "=== Result: LOG=$RC_LOG BA=$RC_BA BP=$RC_BP EMPTY=$RC_EMPTY RL=$RC_RL NONE=$RC_NONE DIS=$RC_DIS POL=$RC_POL SYM=$RC_SYM ESC=$RC_ESC DEF=$RC_DEF OWNM=$RC_OWNM OWNW=$RC_OWNW ALLOW=$RC_ALLOW BYPASS=$RC_BYPASS FIELDS=$RC_FIELDS MRESET=$RC_MRESET PENV=$RC_PENV MAIL=$RC_MAIL INC=$RC_INC ALOG=$RC_ALOG BTLOG=$RC_BTLOG RVARS=$RC_RVARS ROT=$RC_ROT RID=$RC_RID SYSLOG=$RC_SYSLOG ==="
+          echo "=== Result: LOG=$RC_LOG LOGHIT=$RC_LOGHIT BA=$RC_BA BP=$RC_BP EMPTY=$RC_EMPTY RL=$RC_RL NONE=$RC_NONE DIS=$RC_DIS POL=$RC_POL SYM=$RC_SYM ESC=$RC_ESC DEF=$RC_DEF OWNM=$RC_OWNM OWNW=$RC_OWNW ALLOW=$RC_ALLOW BYPASS=$RC_BYPASS FIELDS=$RC_FIELDS MRESET=$RC_MRESET PENV=$RC_PENV MAIL=$RC_MAIL INC=$RC_INC ALOG=$RC_ALOG BTLOG=$RC_BTLOG RVARS=$RC_RVARS ROT=$RC_ROT RID=$RC_RID SYSLOG=$RC_SYSLOG ==="
           [ $RC_LOG   -eq 0 ] && \
+          [ $RC_LOGHIT -eq 0 ] && \
           [ $RC_BA    -eq 0 ] && \
           [ $RC_BP    -eq 0 ] && \
           [ $RC_EMPTY -eq 0 ] && \
@@ -488,6 +503,9 @@ jobs:
           [ $RC_ROT    -eq 0 ] && \
           [ $RC_RID    -eq 0 ] && \
           [ $RC_SYSLOG -eq 0 ]
+
+      - name: Notifier unit tests
+        run: python3 tests/test_notifier_unit.py
 
       - name: Memory check (valgrind, guard-only leaks)
         run: |

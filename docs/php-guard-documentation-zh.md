@@ -358,6 +358,8 @@ exec  "(.*)(&& |\|\| |;)(.*)"  header.User-Agent="*Mozilla*Windows*"
 
 12 个 `|` 分隔字段；最后字段包含制表符分隔的值：`action`、`rule`、`backtrace`，随后（仅在启用 `guard.log_request_vars=1` 的 BLOCK 行上）是请求变量捕获，最后是 referer（`HTTP_REFERER`，无则为 `-`/空）。末尾的制表符字段只会追加、从不插入，因此 `|` 字段数 — 以及针对它编写的每个解析器 — 保持不变；旧日志行只是尾部字段更少。
 
+在 `mode=log` 模式下 `rule` 字段同样会被分类：白名单和规则会对每条被记录的调用进行评估（从不阻断），因此 `rule` 记录了调用为何通过 — `(whitelist)`、匹配到的规则模式（包括在 `block_pattern` 模式下会阻断的规则），或两者均未命中时保持为空。通知器的 `LOG_HIT_FILTER` 依赖该信息。
+
 时间戳为 ISO-8601 UTC、毫秒精度（`2026-12-24T15:00:00.123Z`），因此 guard 行可与访问日志、journald 和通知器明确关联，同一秒内的突发仍可排序。
 
 ### 请求变量捕获（BLOCK 行）
@@ -426,6 +428,9 @@ fail2ban 本身不是软件包依赖：只有在你启用 jail 时过滤器才�
 | `PHPGUARD_LOG` | `/var/log/php<版本>-guard.log` | 要 tail 的 guard 日志：可以是单个路径、逗号分隔的路径列表和/或 shell 通配符 — 例如 `/var/log/php8.6-guard.log,/home/*/guard-cli.log`。覆盖普通用户运行 PHP CLI 的情况 — 其 guard 日志不是 FPM 池写入的全局文件。字面路径即使文件尚不存在也会被跟随（`tail -F` 等待）；通配符条目每 30 秒重新扫描，启动后创建的日志文件会被自动接手。软件包附带的示例配置在构建时按包的 PHP 版本模板化 |
 | `MIN_ACTION` | `BLOCK` | 转发的最低动作级别（`LOG` < `ALLOW` < `BLOCK`） |
 | `ALLOW_FUNC_FILTER` | 空 | 逗号列表：仅这些函数产生 ALLOW 通知 |
+| `LOG_FUNC_FILTER` | 空 | 逗号列表：仅这些函数产生 LOG 通知（`ALLOW_FUNC_FILTER` 的对应版本）。扩展未挂钩的条目会被忽略，且没有任何有效条目时视为“所有函数” — 过滤器只能收窄通道，永远无法将其静音。已挂钩的名称：`exec`、`system`、`shell_exec`、`passthru`、`proc_open`、`popen`、`pcntl_exec`、`putenv`、`dl`、`assert`、`mail`、`mb_send_mail`、`error_log`、`eval`、`include` |
+| `BLOCK_FUNC_FILTER` | 空 | 与 `LOG_FUNC_FILTER` 相同的规则，作用于 BLOCK 通知 |
+| `LOG_HIT_FILTER` | 空 | LOG 通知的命中类型过滤（逗号列表）：`whitelist`（命中 whitelist.conf）、`blacklist`（命中 rules.conf 规则或阻断策略，如 `(block_all)`/`(no_rules)`）、`none`（无规则命中）。无效条目会被忽略；为空或全部无效 = 所有命中 |
 | `DEDUP_WINDOW` / `BATCH_WINDOW` / `BATCH_MAX` | `300` / `15` / `30` | 去重窗口（秒）、批量窗口（秒）、每批最大事件数 |
 | `RATE_LIMIT_PER_MIN` | `18` | 每分钟最大消息数；WeCom errcode `45009` 额外休眠 60 秒 |
 | `MAX_CONTENT` | `3800` | 消息最大大小（字节） |
@@ -442,6 +447,7 @@ fail2ban 本身不是软件包依赖：只有在你启用 jail 时过滤器才�
 
 - **启动时 webhook URL 校验** — 每个已配置的 webhook 必须为 `https://`、不携带凭据，且主机在 `NOTIFIER_ALLOWED_WEBHOOK_HOSTS` 白名单内。
 - **来源标注** — 每条通知带 `src: <标签>` 前缀，便于区分多服务器聚合。
+- **带版本的通知** — 每条通知的头部、`--check`、`--test` 以及守护进程的启动行都会报告通知器所附带的 php-guard 版本。版本在软件包构建时从 `guard.c` 的 `GUARD_VERSION` 模板化生成，因此通知器与扩展始终携带相同的版本串（从代码检出目录运行的副本报告 `(dev)`）。
 - **Exfil guard** — 默认最小化发往外部 webhook 的内容：省略 args 和回溯、剥离 URI 查询串、脱敏形似机密的值。
 - **Markdown 转义** — 插入 WeCom markdown 消息的每个字段都被转义，伪造的 `User-Agent`/`REMOTE_ADDR` 无法向管理员的 WeCom 客户端注入 markdown。
 - **背压** — 内部队列满时丢弃事件并发出限速警告，而不是阻塞或无限增长。

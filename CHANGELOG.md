@@ -5,6 +5,49 @@ All notable changes to php-guard are documented here. Format follows
 
 ## [Unreleased 0.0.4-alpha]
 
+### Added
+
+- **The WeCom notifier now reports the php-guard version everywhere it
+  speaks** — in every notice header, `--check`, `--test` and the daemon's
+  startup line.  The version is templated from `guard.c`'s
+  `GUARD_VERSION` define at package build time (`@GUARD_VERSION@` in
+  `guard-notifier.py`), so the notifier and the extension always carry the
+  same version string; a copy run from a checkout reports `(dev)`.
+  `tests/check-deb.sh` asserts the substitution on every build.
+- **Per-channel function filters for the notifier.**
+  `LOG_FUNC_FILTER` / `BLOCK_FUNC_FILTER` (comma lists) are the
+  counterparts of the existing `ALLOW_FUNC_FILTER` for the LOG and BLOCK
+  channels.  Entries the extension does not hook are ignored, and a
+  filter with zero valid entries degrades to "all functions" — the
+  filters can narrow a channel but never silence it.  `--check` reports
+  the effective filters and calls out ignored entries.
+- **Hit classification for log-only traffic.**  In `mode=log` the rule
+  field of every LOG line (hooked functions, `eval()`, `error_log()`)
+  now records why the call passed: `(whitelist)` when whitelist.conf
+  matched, the matched rule pattern (including rules that would block in
+  `block_pattern` mode) when a rule applied, or empty when nothing
+  matched.  The notifier can therefore filter LOG notices by hit type via
+  `LOG_HIT_FILTER` (`whitelist` / `blacklist` / `none`; empty or invalid
+  = all hits, same fail-safe parsing as the function filters).  Covered
+  by `tests/test_log_hit_classification.php` (extension) and
+  `tests/test_notifier_unit.py` (notifier parsing/filtering, new CI step).
+
+### Fixed
+
+- Package upgrades no longer overwrite operator-edited configuration. The
+  deb built by `tools/package.sh` shipped `guard.ini`, `rules.conf`,
+  `whitelist.conf`, the logrotate snippet and the fail2ban filter as plain
+  payload files, so every upgrade silently replaced them with the packaged
+  defaults. They are now registered in `DEBIAN/conffiles` (with a generated
+  `DEBIAN/md5sums`): unchanged files still update in place, while locally
+  modified files get dpkg's standard four-option prompt — keep your version
+  (the default), install the maintainer's version, show the diff, or open a
+  shell. Upgrades run without a terminal keep the operator's file and save
+  the new default as `<file>.dpkg-dist`. The first upgrade from earlier,
+  pre-conffile packages is safe as well: dpkg treats the existing files as
+  operator data and keeps them. `tests/check-deb.sh` now asserts the
+  conffiles and md5sums control files on every build.
+
 ## [0.0.3-alpha]
 
 ### Fixed

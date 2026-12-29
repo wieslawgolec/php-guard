@@ -157,8 +157,26 @@ awk -v php_ver="$PHP_VER" '{
 NOTIFIER_SHARE="$PKG_DIR/usr/share/php-guard/${PHP_VER}"
 mkdir -p "$NOTIFIER_SHARE"
 
-cp guard-notifier.py "$NOTIFIER_SHARE/guard-notifier.py"
+# The notifier reports the php-guard version in every notice, in --check /
+# --test output and in its startup line.  Substitute the GUARD_VERSION
+# #define from guard.c — the extension's own version string — so notifier
+# and extension always carry the same version.  A checkout copy without
+# the substitution reports "(dev)".
+GUARD_VERSION="$(sed -n 's/^#define GUARD_VERSION "\(.*\)"$/\1/p' guard.c | head -n 1)"
+if [[ -z "$GUARD_VERSION" ]]; then
+  GUARD_VERSION="$UPSTREAM"
+fi
+
+awk -v guard_version="$GUARD_VERSION" '{
+  gsub(/@GUARD_VERSION@/, guard_version)
+  print
+}' guard-notifier.py > "$NOTIFIER_SHARE/guard-notifier.py"
 chmod 0755 "$NOTIFIER_SHARE/guard-notifier.py"
+
+if grep -q '@GUARD_VERSION@' "$NOTIFIER_SHARE/guard-notifier.py"; then
+  echo "Error: @GUARD_VERSION@ placeholder left in packaged guard-notifier.py" >&2
+  exit 1
+fi
 
 awk -v php_ver="$PHP_VER" '{
   gsub(/@PHP_VER@/, php_ver)
@@ -233,6 +251,47 @@ fi
 EOF
 
 chmod 0755 "$PKG_DIR/DEBIAN/postinst" "$PKG_DIR/DEBIAN/prerm"
+
+# ---------------------------------------------------------------------------
+# Conffiles.  Everything this package ships under /etc is registered with
+# dpkg, so an upgrade never silently overwrites an operator-edited config:
+#
+#   fresh install             -> file is installed
+#   upgrade, file unmodified  -> replaced in place, no questions asked
+#   upgrade, file modified    -> dpkg asks (interactive terminal):
+#       Y or I  : install the package maintainer's version
+#       N or O  : keep your currently-installed version  (default)
+#       D       : show the differences between the versions
+#       Z       : start a shell to examine the situation
+#   upgrade without a terminal (unattended-upgrades, apt in scripts)
+#                             -> the operator's file is kept and the packaged
+#                                default is saved next to it as .dpkg-dist
+#
+# Upgrades from pre-conffile releases are covered as well: dpkg treats an
+# existing file that becomes a conffile as operator data ("File on system
+# created by you or by a script") and keeps it, saving the new default as
+# <file>.dpkg-dist.
+# ---------------------------------------------------------------------------
+cat > "$PKG_DIR/DEBIAN/conffiles" <<EOF
+/etc/php/${PHP_VER}/mods-available/${EXT_NAME}.ini
+/etc/php-guard/${PHP_VER}/rules.conf
+/etc/php-guard/${PHP_VER}/whitelist.conf
+/etc/logrotate.d/php${PHP_VER}-guard
+/etc/fail2ban/filter.d/php${PHP_VER}-guard.conf
+EOF
+
+# md5sums of the shipped data files (control area excluded).  dpkg records
+# each conffile's shipped hash from these in its status database, so later
+# upgrades can tell a pristine config from a locally edited one; it also
+# makes `dpkg -V ${PKG_NAME}` usable.  Deterministic order for reproducible
+# builds.
+(
+  cd "$PKG_DIR"
+  find . -type f ! -path './DEBIAN/*' -print0 \
+    | LC_ALL=C sort -z \
+    | xargs -0 md5sum \
+    | sed 's#  \./#  /#'
+) > "$PKG_DIR/DEBIAN/md5sums"
 
 DEB_FILE="pkg/${PKG_NAME}_${DEB_VERSION}_${ARCH}.deb"
 dpkg-deb --build --root-owner-group "$PKG_DIR" "$DEB_FILE"

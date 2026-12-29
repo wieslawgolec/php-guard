@@ -91,11 +91,31 @@ From `tools/package.sh`:
 
 - `guard.so` into the PHP extension directory
 - `guard.ini` containing `extension=guard.so` into `/etc/php/<version>/mods-available/`
-- Example `rules.conf` into `/etc/php-guard/<version>/rules.conf`
+- Example `rules.conf` and `whitelist.conf` into `/etc/php-guard/<version>/`
+- A logrotate snippet (`/etc/logrotate.d/php<version>-guard`) and a fail2ban filter (`/etc/fail2ban/filter.d/php<version>-guard.conf`, inactive until you define a jail)
 - `postinst` script that runs `phpenmod -v <version> -s <sapi> guard` for all SAPIs
 - `prerm` script that runs `phpdismod` on remove/upgrade
 
 Depends on `php<version>-common`. Provides the virtual package `php-guard`.
+
+### Configuration files survive upgrades
+
+Every file the package ships under `/etc` is registered as a dpkg conffile
+(`guard.ini`, `rules.conf`, `whitelist.conf`, the logrotate snippet and the
+fail2ban filter), so dpkg never silently replaces an edited configuration:
+
+- File unmodified since installation — updated in place on upgrade.
+- File modified — dpkg asks what to do (interactive installs):
+  - `Y` / `I` — install the package maintainer's version
+  - `N` / `O` — keep your currently-installed version (the default)
+  - `D` — show the differences between the versions
+  - `Z` — start a shell to examine the situation
+- Non-interactive upgrades (unattended-upgrades, `apt -y` in scripts) keep
+  your file and save the packaged default next to it as `<file>.dpkg-dist`.
+
+Upgrading from packages older than this change is covered too: the existing
+on-disk configs are treated as operator data and kept, with the new defaults
+saved as `<file>.dpkg-dist` next to them.
 
 The packaged `rules.conf` is an example. It is loaded from `/etc/php-guard/<version>/rules.conf`. By default `guard.empty_rules_action=block` (fail-closed) — this is the recommended setting for production `block_pattern` deployments. The rules file is part of the trusted computing base: it must not be writable by the PHP worker user.
 

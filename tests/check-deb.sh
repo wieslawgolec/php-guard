@@ -41,6 +41,7 @@ exp_deps="php${ver}-common"
 tmpdir="$(mktemp -d)"
 trap 'rm -rf "$tmpdir"' EXIT
 dpkg-deb -x "$deb" "$tmpdir"
+dpkg-deb -e "$deb" "$tmpdir/DEBIAN"
 
 mapfile -d '' so_matches < <(find "$tmpdir" -type f -name 'guard.so' -print0)
 [[ ${#so_matches[@]} -eq 1 ]] || fail "Expected exactly 1 guard.so in payload, found ${#so_matches[@]}"
@@ -48,6 +49,7 @@ mapfile -d '' so_matches < <(find "$tmpdir" -type f -name 'guard.so' -print0)
 so_rel="usr/lib/php/${abi}/guard.so"
 ini_rel="etc/php/${ver}/mods-available/guard.ini"
 rules_rel="etc/php-guard/${ver}/rules.conf"
+whitelist_rel="etc/php-guard/${ver}/whitelist.conf"
 rot_rel="etc/logrotate.d/php${ver}-guard"
 f2b_rel="etc/fail2ban/filter.d/php${ver}-guard.conf"
 share_rel="usr/share/php-guard/${ver}"
@@ -56,7 +58,7 @@ env_rel="${share_rel}/notifier.env.example"
 svc_rel="${share_rel}/php${ver}-guard-notifier.service"
 inst_rel="${share_rel}/install-notifier.sh"
 
-for rel in "$so_rel" "$ini_rel" "$rules_rel" "$rot_rel" "$f2b_rel" \
+for rel in "$so_rel" "$ini_rel" "$rules_rel" "$whitelist_rel" "$rot_rel" "$f2b_rel" \
            "$npy_rel" "$env_rel" "$svc_rel" "$inst_rel"; do
   [[ -f "${tmpdir}/${rel}" && -s "${tmpdir}/${rel}" ]] || fail "Missing or empty payload file: $rel"
 done
@@ -95,11 +97,105 @@ grep -q "RestartPreventExitStatus=2" "${tmpdir}/${svc_rel}" \
 grep -q "@PHP_VER@" "${tmpdir}/${svc_rel}" \
   && fail "raw @PHP_VER@ left in ${svc_rel}"
 
-# sample config: per-version log path substituted, no raw placeholder
+# sample config: per-version log path substituted, no raw placeholder;
+# the new filter settings must be documented in it
 grep -q "/var/log/php${ver}-guard.log" "${tmpdir}/${env_rel}" \
   || fail "sample config PHPGUARD_LOG not version-substituted (${env_rel})"
 grep -q "@PHP_VER@" "${tmpdir}/${env_rel}" \
   && fail "raw @PHP_VER@ left in ${env_rel}"
+grep -q "^#LOG_FUNC_FILTER=" "${tmpdir}/${env_rel}" \
+  || fail "sample config missing LOG_FUNC_FILTER (${env_rel})"
+grep -q "^#BLOCK_FUNC_FILTER=" "${tmpdir}/${env_rel}" \
+  || fail "sample config missing BLOCK_FUNC_FILTER (${env_rel})"
+grep -q "^#LOG_HIT_FILTER=" "${tmpdir}/${env_rel}" \
+  || fail "sample config missing LOG_HIT_FILTER (${env_rel})"
+
+# ---------------------------------------------------------------------------
+# Conffiles: everything shipped under /etc must be registered with dpkg so
+# that an upgrade never silently overwrites an operator-edited config (dpkg
+# prompts, or keeps the local file and drops the packaged default as
+# .dpkg-dist).
+# ---------------------------------------------------------------------------
+[[ -f "${tmpdir}/DEBIAN/conffiles" ]] \
+  || fail "DEBIAN/conffiles missing — configs would be silently overwritten on upgrade"
+
+conffiles_expected="$(LC_ALL=C sort <<EOF
+/${ini_rel}
+/${rules_rel}
+/${whitelist_rel}
+/${rot_rel}
+/${f2b_rel}
+EOF
+)"
+conffiles_actual="$(LC_ALL=C sort "${tmpdir}/DEBIAN/conffiles")"
+[[ "$conffiles_actual" == "$conffiles_expected" ]] \
+  || fail "DEBIAN/conffiles mismatch, got:
+${conffiles_actual}
+expected:
+${conffiles_expected}"
+
+while IFS= read -r cf; do
+  [[ -f "${tmpdir}${cf}" ]] || fail "conffile registered but not shipped in payload: ${cf}"
+done < "${tmpdir}/DEBIAN/conffiles"
+
+# md5sums: dpkg records each conffile's shipped hash from this file so later
+# upgrades can tell a pristine config from a locally edited one; `dpkg -V`
+# relies on it too.  Every hash must match the payload.
+[[ -f "${tmpdir}/DEBIAN/md5sums" ]] || fail "DEBIAN/md5sums missing"
+while IFS= read -r line; do
+  sum="${line%% *}"
+  rel="${line#*  }"
+  [[ -f "${tmpdir}${rel}" ]] || fail "md5sums lists absent file: ${rel}"
+  actual_sum="$(md5sum "${tmpdir}${rel}" | awk '{print $1}')"
+  [[ "$sum" == "$actual_sum" ]] || fail "md5 mismatch for ${rel}"
+done < "${tmpdir}/DEBIAN/md5sums"
+
+# notifier version: templated from guard.c's GUARD_VERSION at build time —
+# no raw placeholder may survive and the embedded version must look like one
+grep -q "@GUARD_VERSION@" "${tmpdir}/${npy_rel}" \
+  && fail "raw @GUARD_VERSION@ left in ${npy_rel}"
+grep -qE '^_RAW_VERSION = "[0-9][0-9A-Za-z.+~-]*"$' "${tmpdir}/${npy_rel}" \
+  || fail "shipped ${npy_rel} does not carry the guard version string"
+
+# ---------------------------------------------------------------------------
+# Conffiles: everything shipped under /etc must be registered with dpkg so
+# that an upgrade never silently overwrites an operator-edited config (dpkg
+# prompts, or keeps the local file and drops the packaged default as
+# .dpkg-dist).
+# ---------------------------------------------------------------------------
+[[ -f "${tmpdir}/DEBIAN/conffiles" ]] \
+  || fail "DEBIAN/conffiles missing — configs would be silently overwritten on upgrade"
+
+conffiles_expected="$(LC_ALL=C sort <<EOF
+/${ini_rel}
+/${rules_rel}
+/${whitelist_rel}
+/${rot_rel}
+/${f2b_rel}
+EOF
+)"
+conffiles_actual="$(LC_ALL=C sort "${tmpdir}/DEBIAN/conffiles")"
+[[ "$conffiles_actual" == "$conffiles_expected" ]] \
+  || fail "DEBIAN/conffiles mismatch, got:
+${conffiles_actual}
+expected:
+${conffiles_expected}"
+
+while IFS= read -r cf; do
+  [[ -f "${tmpdir}${cf}" ]] || fail "conffile registered but not shipped in payload: ${cf}"
+done < "${tmpdir}/DEBIAN/conffiles"
+
+# md5sums: dpkg records each conffile's shipped hash from this file so later
+# upgrades can tell a pristine config from a locally edited one; `dpkg -V`
+# relies on it too.  Every hash must match the payload.
+[[ -f "${tmpdir}/DEBIAN/md5sums" ]] || fail "DEBIAN/md5sums missing"
+while IFS= read -r line; do
+  sum="${line%% *}"
+  rel="${line#*  }"
+  [[ -f "${tmpdir}${rel}" ]] || fail "md5sums lists absent file: ${rel}"
+  actual_sum="$(md5sum "${tmpdir}${rel}" | awk '{print $1}')"
+  [[ "$sum" == "$actual_sum" ]] || fail "md5 mismatch for ${rel}"
+done < "${tmpdir}/DEBIAN/md5sums"
 
 if command -v sh >/dev/null 2>&1; then
   sh -n "${tmpdir}/${inst_rel}" || fail "install-notifier.sh has shell syntax errors"
@@ -118,5 +214,5 @@ fi
 
 printf 'OK: %s %s (%s) Depends=%s\n' "$pkg" "$pkg_ver" "$arch" "$deps"
 printf 'PHP=%s ABI=%s\n' "$php_full" "$abi"
-printf 'Files: %s, %s, %s, %s, %s\n' "$so_rel" "$ini_rel" "$rules_rel" "$rot_rel" "$f2b_rel"
+printf 'Files: %s, %s, %s, %s, %s, %s\n' "$so_rel" "$ini_rel" "$rules_rel" "$whitelist_rel" "$rot_rel" "$f2b_rel"
 printf 'Notifier (opt-in material): %s, %s, %s, %s\n' "$npy_rel" "$env_rel" "$svc_rel" "$inst_rel"

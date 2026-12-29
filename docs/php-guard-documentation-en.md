@@ -363,6 +363,8 @@ The whole stringified argument string (raw and normalized) is bounded by `guard.
 
 12 pipe-separated fields; the last field contains tab-separated values: `action`, `rule`, `backtrace`, then (only on BLOCK lines with `guard.log_request_vars=1`) the request-variable capture, and finally the referer (`HTTP_REFERER`, `-`/empty when absent).  The trailing tab fields are appended, never inserted, so the pipe-field count — and every parser written against it — is unchanged; older log lines simply have fewer trailing fields.
 
+In `mode=log` the `rule` field is classified as well: the whitelist and the rules are evaluated for every logged call (nothing is ever blocked), so `rule` records why the call passed — `(whitelist)`, the matched rule pattern (including rules that would block in `block_pattern` mode), or empty when neither the whitelist nor any rule matched.  The WeCom notifier's `LOG_HIT_FILTER` builds on this.
+
 Timestamps are ISO-8601 UTC with millisecond precision (`2026-12-24T15:00:00.123Z`), so guard lines correlate unambiguously with access logs, journald and the notifier, and bursts inside one second remain orderable.
 
 ### Request-variable capture (BLOCK lines)
@@ -431,6 +433,9 @@ Configuration (environment variables, see `notifier.env.example`):
 | `PHPGUARD_LOG` | `/var/log/php<version>-guard.log` | Guard log(s) to tail: a single path, a comma-separated list of paths, and/or shell wildcards — e.g. `/var/log/php8.6-guard.log,/home/*/guard-cli.log`. This covers CLI PHP runs by normal users, whose guard log is not the global file the FPM pool writes to. Literal paths are followed even before they exist (`tail -F` waits); wildcard entries are re-scanned every 30 s, so log files created after startup are picked up automatically. The shipped sample config is templated with the package's PHP version |
 | `MIN_ACTION` | `BLOCK` | Minimum action level to forward (`LOG` < `ALLOW` < `BLOCK`) |
 | `ALLOW_FUNC_FILTER` | empty | Comma list: only these functions produce ALLOW notices |
+| `LOG_FUNC_FILTER` | empty | Comma list: only these functions produce LOG notices (counterpart of `ALLOW_FUNC_FILTER`).  Entries the extension does not hook are ignored, and zero valid entries means "all functions" — the filter can narrow the channel but never silence it.  Hooked names: `exec`, `system`, `shell_exec`, `passthru`, `proc_open`, `popen`, `pcntl_exec`, `putenv`, `dl`, `assert`, `mail`, `mb_send_mail`, `error_log`, `eval`, `include` |
+| `BLOCK_FUNC_FILTER` | empty | Same rules as `LOG_FUNC_FILTER`, for BLOCK notices |
+| `LOG_HIT_FILTER` | empty | Comma list of hit types for LOG notices: `whitelist` (matched whitelist.conf), `blacklist` (matched a rules.conf rule or a blocking policy such as `(block_all)`/`(no_rules)`), `none` (no rule involved).  Invalid entries are ignored; empty or fully invalid = all hits |
 | `DEDUP_WINDOW` / `BATCH_WINDOW` / `BATCH_MAX` | `300` / `15` / `30` | Dedup window (s), batch window (s), max events per batch |
 | `RATE_LIMIT_PER_MIN` | `18` | Max messages per minute; WeCom errcode `45009` additionally sleeps 60 s |
 | `MAX_CONTENT` | `3800` | Max message size (bytes) |
@@ -447,6 +452,7 @@ Hardening built into the notifier:
 
 - **Webhook URL validation at startup** — every configured webhook must be `https://`, carry no credentials, and its host must be in `NOTIFIER_ALLOWED_WEBHOOK_HOSTS`.
 - **Source labelling** — each notice is prefixed with `src: <label>` so multi-server aggregations are distinguishable.
+- **Versioned notices** — every notice header, `--check`, `--test` and the daemon's startup line report the php-guard version the notifier ships with.  The version is templated from `guard.c`'s `GUARD_VERSION` at package build time, so the notifier and the extension always carry the same string (a copy run from a checkout reports `(dev)`).
 - **Exfil guard** — notices sent to an external webhook are minimized by default: args and backtraces are omitted, the URI query string is stripped, and secret-looking values are redacted.
 - **Markdown escaping** — every field interpolated into the WeCom markdown message is escaped, so a crafted `User-Agent`/`REMOTE_ADDR` cannot inject markdown into the admin's WeCom client.
 - **Backpressure** — a full internal queue drops events with a rate-limited warning instead of blocking or growing unbounded.

@@ -30,6 +30,19 @@ runs by normal users, whose guard log is not the global file the FPM pool
 writes to.  Wildcard entries are re-scanned every 30 s, so log files
 created after startup are picked up automatically.
 
+Filtering (all optional): LOG_FUNC_FILTER / BLOCK_FUNC_FILTER restrict the
+LOG/BLOCK channels to the given comma list of functions; LOG_HIT_FILTER
+restricts LOG notices to hit types (whitelist / blacklist / none) — the
+hit type is classified from the rule field guard writes on every line
+('(whitelist)', the matched rule pattern, or empty).  Entries the
+extension does not cover are ignored, and a filter with zero valid
+entries degrades to "all": the filters narrow a channel but can never
+silence it.
+
+The notifier reports the php-guard version it ships with (templated from
+guard.c's GUARD_VERSION at package build time) in every notice, in
+--check / --test output and in the daemon's startup line.
+
 The message language (the notifier's own output and the static labels
 inside WeCom notices) is selected by --lang (highest priority) or the
 NOTIFIER_LANG config value: "en" (default), "zh" 中文, "pl" polski.
@@ -110,6 +123,17 @@ if __name__ == "__main__":
     _ENV_KEYS_LOADED = load_env_file(_ENV_FILE)
 
 # ---------------------------------------------------------------------------
+# Version: the notifier reports the php-guard version it ships with, in
+# every WeCom notice, in --check / --test output and in the daemon's
+# startup line.  Package builds substitute the GUARD_VERSION #define from
+# guard.c for @GUARD_VERSION@ (tools/package.sh), so the notifier and the
+# extension always carry the same version string.  A copy run straight
+# from a git checkout keeps the literal placeholder and reports "(dev)".
+# ---------------------------------------------------------------------------
+_RAW_VERSION = "@GUARD_VERSION@"
+NOTIFIER_VERSION = "(dev)" if _RAW_VERSION.startswith("@") else _RAW_VERSION
+
+# ---------------------------------------------------------------------------
 # Message language: --lang > NOTIFIER_LANG (config file / process
 # environment) > "en".  Resolved after the config file is loaded, so
 # NOTIFIER_LANG from notifier.env is visible; unknown values fall back to
@@ -134,8 +158,9 @@ if _ARGS is not None and getattr(_ARGS, "lang", None):
 # ---------------------------------------------------------------------------
 _STRINGS = {
     "en": {
-        "notice_header": "**phpguard** — {n} events — src: {src}",
+        "notice_header": "**phpguard {ver}** — {n} events — src: {src}",
         "src_label": "src",
+        "version_label": "version",
         "args_label": "args:",
         "rule_label": "rule:",
         "bt_label": "bt:",
@@ -176,8 +201,9 @@ _STRINGS = {
         "queue_full": "[notifier] queue full — dropped {n} event(s) so far ({path})",
     },
     "zh": {
-        "notice_header": "**phpguard** — {n} 个事件 — 来源：{src}",
+        "notice_header": "**phpguard {ver}** — {n} 个事件 — 来源：{src}",
         "src_label": "来源",
+        "version_label": "版本",
         "args_label": "参数:",
         "rule_label": "规则:",
         "bt_label": "回溯:",
@@ -218,8 +244,9 @@ _STRINGS = {
         "queue_full": "[notifier] 队列已满 — 已丢弃 {n} 个事件（{path}）",
     },
     "pl": {
-        "notice_header": "**phpguard** — zdarzeń: {n} — źródło: {src}",
+        "notice_header": "**phpguard {ver}** — zdarzeń: {n} — źródło: {src}",
         "src_label": "źródło",
+        "version_label": "wersja",
         "args_label": "argumenty:",
         "rule_label": "reguła:",
         "bt_label": "backtrace:",
@@ -279,6 +306,65 @@ LOG_SPEC         = os.environ.get("PHPGUARD_LOG", "/var/log/php-guard.log")
 MIN_ACTION       = os.environ.get("MIN_ACTION", "BLOCK").upper()
 ALLOW_FUNCS      = set(f.strip() for f in
                        os.environ.get("ALLOW_FUNC_FILTER", "").split(",") if f.strip())
+
+# Functions the extension actually hooks and logs (guard.c: the hooked
+# internal functions plus the eval and include visibility hooks).  The
+# LOG/BLOCK function filters accept only these names: an entry the
+# extension does not cover would silently silence every notice for it, so
+# unknown names are ignored — and when no entry is valid the filter is
+# treated as empty.  That keeps the fail-safe direction: the filters can
+# narrow the LOG/BLOCK channels but can never disable them.
+GUARD_HOOKED_FUNCS = frozenset((
+    "exec", "system", "shell_exec", "passthru", "proc_open", "popen",
+    "pcntl_exec", "putenv", "dl", "assert", "mail", "mb_send_mail",
+    "error_log", "eval", "include",
+))
+
+def parse_func_filter(raw: str) -> set:
+    """Parse a comma-separated function filter against GUARD_HOOKED_FUNCS.
+    Unknown entries are ignored; zero valid entries means "all functions"
+    (unfiltered)."""
+    valid = set()
+    for name in (raw or "").split(","):
+        name = name.strip().lower()
+        if name in GUARD_HOOKED_FUNCS:
+            valid.add(name)
+    return valid
+
+LOG_FUNCS       = parse_func_filter(os.environ.get("LOG_FUNC_FILTER", ""))
+BLOCK_FUNCS     = parse_func_filter(os.environ.get("BLOCK_FUNC_FILTER", ""))
+
+# LOG notice hit filter.  The hit type is classified from the rule field
+# guard writes on every line (see hit_of() below): 'whitelist' — matched
+# whitelist.conf; 'blacklist' — matched a rules.conf rule or a blocking
+# policy; 'none' — nothing matched.  Same fail-safe parsing as the
+# function filters: invalid entries are ignored and zero valid entries
+# means "all hits" (LOG notices cannot be switched off here either).
+LOG_HIT_VALUES = frozenset(("whitelist", "blacklist", "none"))
+
+def parse_hit_filter(raw: str) -> set:
+    """Parse a comma-separated hit-type filter against LOG_HIT_VALUES."""
+    valid = set()
+    for name in (raw or "").split(","):
+        name = name.strip().lower()
+        if name in LOG_HIT_VALUES:
+            valid.add(name)
+    return valid
+
+LOG_HITS = parse_hit_filter(os.environ.get("LOG_HIT_FILTER", ""))
+
+def ignored_filter_entries(raw: str, allowed: frozenset) -> list:
+    """Entries of a comma-separated filter that are not valid names.  They
+    are ignored at runtime (fail-safe, see parse_func_filter); --check
+    reports them so operator typos surface instead of silently degrading
+    the filter to 'all'."""
+    ignored = []
+    for e in (raw or "").split(","):
+        e = e.strip().lower()
+        if e and e not in allowed:
+            ignored.append(e)
+    return ignored
+
 DEDUP_WINDOW     = float(os.environ.get("DEDUP_WINDOW", "300"))
 BATCH_WINDOW     = float(os.environ.get("BATCH_WINDOW", "15"))
 BATCH_MAX        = int(os.environ.get("BATCH_MAX", "30"))
@@ -410,9 +496,29 @@ _ORDER = {"LOG": 0, "ALLOW": 1, "BLOCK": 2}
 def passes_min(e: Event) -> bool:
     return _ORDER.get(e.action, 0) >= _ORDER.get(MIN_ACTION, 2)
 
+def hit_of(e: Event) -> str:
+    """Why did this call pass or get blocked?  Classified from the rule
+    field guard writes on every log line: '(whitelist)' — matched
+    whitelist.conf; any other non-empty rule text — matched a rules.conf
+    rule or a blocking policy ('(block_all)', '(no_rules)',
+    '(include_indicator:…)'); empty — nothing matched.  In mode=log the
+    extension classifies log-only calls the same way, so LOG lines carry
+    the same information as BLOCK/ALLOW lines."""
+    if e.action == "BLOCK":
+        return "blacklist"
+    if e.rule == "(whitelist)":
+        return "whitelist"
+    if e.rule:
+        return "blacklist"
+    return "none"
+
 def route(e: Event):
     if e.action == "BLOCK":
-        return WECOM_URL_BLOCK or None
+        if not WECOM_URL_BLOCK:
+            return None
+        if BLOCK_FUNCS and e.func.lower() not in BLOCK_FUNCS:
+            return None
+        return WECOM_URL_BLOCK
     if e.action == "ALLOW":
         if not WECOM_URL_ALLOW:
             return None
@@ -420,7 +526,13 @@ def route(e: Event):
             return None
         return WECOM_URL_ALLOW
     if e.action == "LOG":
-        return WECOM_URL_LOG or None
+        if not WECOM_URL_LOG:
+            return None
+        if LOG_FUNCS and e.func.lower() not in LOG_FUNCS:
+            return None
+        if LOG_HITS and hit_of(e) not in LOG_HITS:
+            return None
+        return WECOM_URL_LOG
     return None
 
 def truncate(s: str, n: int) -> str:
@@ -489,7 +601,8 @@ def resolve_source(e=None) -> str:
 
 def format_batch(events):
     src = md_escape(resolve_source(events[0][0] if events else None)) or "unknown"
-    lines = [t("notice_header", n=sum(c for _, c in events), src=src)]
+    lines = [t("notice_header", n=sum(c for _, c in events), src=src,
+               ver=md_escape(NOTIFIER_VERSION))]
     for e, cnt in events:
         icon = {"BLOCK": "🛑", "ALLOW": "✅", "LOG": "📝"}.get(e.action, "•")
         # every field interpolated into the message must be
@@ -633,6 +746,10 @@ def main():
     if errs:
         fatal_config(errs)
 
+    # One line the journal keeps forever: which php-guard build produced
+    # the notices this daemon forwards.
+    print(f"[notifier] php-guard {NOTIFIER_VERSION}", file=sys.stderr)
+
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT,  lambda *_: stop.set())
@@ -691,6 +808,7 @@ def run_check() -> int:
     Exit 0 = ready to run, 1 = not configured / invalid.  This is also the
     pre-enable check for the operator: run it after editing notifier.env."""
     print(t("check_title"))
+    print(f"  version       : {NOTIFIER_VERSION} (php-guard)")
     if os.path.isfile(_ENV_FILE):
         print(t("cfg_line_found", file=_ENV_FILE, n=_ENV_KEYS_LOADED))
     else:
@@ -706,7 +824,7 @@ def run_check() -> int:
         else:
             host = urlsplit(url).hostname or "?"
             print(f"  {name}: {t('configured_at', host=host)}")
-    print(f"  PHPGUARD_LOG : {LOG_SPEC}")
+    print(f"  PHPGUARD_LOG  : {LOG_SPEC}")
     log_paths = expand_log_spec()
     if log_paths:
         for p in log_paths:
@@ -714,6 +832,17 @@ def run_check() -> int:
             print(f"    {t('tailing')} {p}{note}")
     else:
         print(f"    {t('no_match', n=int(LOG_RESCAN_SECONDS))}")
+    for name, raw, allowed, eff in (
+        ("LOG_FUNC_FILTER",   os.environ.get("LOG_FUNC_FILTER", ""),  GUARD_HOOKED_FUNCS, LOG_FUNCS),
+        ("BLOCK_FUNC_FILTER", os.environ.get("BLOCK_FUNC_FILTER", ""), GUARD_HOOKED_FUNCS, BLOCK_FUNCS),
+        ("LOG_HIT_FILTER",    os.environ.get("LOG_HIT_FILTER", ""),    LOG_HIT_VALUES,     LOG_HITS),
+    ):
+        ignored = ignored_filter_entries(raw, allowed)
+        eff_s = ", ".join(sorted(eff)) if eff else "(all — unfiltered)"
+        line = f"  {name:<17}: {eff_s}"
+        if ignored:
+            line += f"   [ignored: {', '.join(ignored)}]"
+        print(line)
     errs = config_errors()
     if errs:
         print(f"\n{t('not_ready')}")
@@ -749,7 +878,8 @@ def run_test() -> int:
     for name, url in targets:
         host = urlsplit(url).hostname or "?"
         content = "\n".join([
-            f"**phpguard** — {t('test_notice')} — {name}",
+            f"**phpguard {md_escape(NOTIFIER_VERSION)}** — {t('test_notice')} — {name}",
+            f"> {t('version_label')}: `{md_escape(NOTIFIER_VERSION)}`",
             f"> {t('src_label')}: `{src}`",
             f"> {t('sent_label')}: `{stamp}`",
             f"> {t('config_label')}: `{md_escape(_ENV_FILE)}`",

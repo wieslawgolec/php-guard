@@ -358,6 +358,8 @@ Cały stringified string argumentów (surowy i znormalizowany) jest ograniczony 
 
 12 pól rozdzielonych `|`; ostatnie pole zawiera wartości rozdzielone tabulatorem: `action`, `rule`, `backtrace`, potem (tylko na liniach BLOCK z `guard.log_request_vars=1`) przechwycenie zmiennych żądania, a na końcu referer (`HTTP_REFERER`, `-`/puste gdy brak). Pola końcowe (po tabulatorze) są dodawane, nigdy wstawiane, więc liczba pól `|` — i każdy parser napisany względem niej — pozostaje bez zmian; starsze linie logu mają po prostu mniej pól końcowych.
 
+W trybie `mode=log` pole `rule` również jest klasyfikowane: whitelist i reguły są ewaluowane dla każdego logowanego wywołania (nic nie jest blokowane), więc `rule` zapisuje, dlaczego wywołanie przeszło — `(whitelist)`, wzorzec dopasowanej reguły (łącznie z regułami, które w trybie `block_pattern` zablokowałyby wywołanie) lub pozostaje puste, gdy ani whitelist, ani żadna reguła nie dopasowała. Na tym bazuje `LOG_HIT_FILTER` w notifierze WeCom.
+
 Znaczniki czasu są w ISO-8601 UTC z precyzją do milisekund (`2026-12-24T15:00:00.123Z`), dzięki czemu linie guard jednoznacznie korelują z logami dostępu, journald i notifierem, a serje w obrębie jednej sekundy pozostają uporządkowane.
 
 ### Przechwycenie zmiennych żądania (linie BLOCK)
@@ -426,6 +428,9 @@ Konfiguracja (zmienne środowiskowe, patrz `notifier.env.example`):
 | `PHPGUARD_LOG` | `/var/log/php<wersja>-guard.log` | Log(i) guard do śledzenia: pojedyncza ścieżka, lista ścieżek po przecinku i/lub wildcards powłoki — np. `/var/log/php8.6-guard.log,/home/*/guard-cli.log`. Pokrywa uruchomienia PHP CLI jako zwykły użytkownik — jego log guard nie jest globalnym plikiem, do którego pisze pula FPM. Ścieżki literalne są śledzone nawet przed powstaniem pliku (`tail -F` czeka); wpisy z wildcardami są ponownie skanowane co 30 s, więc pliki logów stworzone po starcie są podejmowane automatycznie. Przykładowa konfiguracja z paczki jest templatowana z wersją PHP paczki |
 | `MIN_ACTION` | `BLOCK` | Minimalny poziom akcji do przekazania (`LOG` < `ALLOW` < `BLOCK`) |
 | `ALLOW_FUNC_FILTER` | puste | Lista po przecinku: tylko te funkcje generują powiadomienia ALLOW |
+| `LOG_FUNC_FILTER` | puste | Lista po przecinku: tylko te funkcje generują powiadomienia LOG (odpowiednik `ALLOW_FUNC_FILTER`). Wpisy, których rozszerzenie nie obsługuje, są ignorowane, a zero poprawnych wpisów oznacza „wszystkie funkcje” — filtr może zawęzić kanał, nigdy go nie wyciszy. Obsługiwane nazwy: `exec`, `system`, `shell_exec`, `passthru`, `proc_open`, `popen`, `pcntl_exec`, `putenv`, `dl`, `assert`, `mail`, `mb_send_mail`, `error_log`, `eval`, `include` |
+| `BLOCK_FUNC_FILTER` | puste | Te same zasady co `LOG_FUNC_FILTER`, dla powiadomień BLOCK |
+| `LOG_HIT_FILTER` | puste | Lista po przecinku typów trafień dla powiadomień LOG: `whitelist` (trafienie na liście dozwolonych), `blacklist` (dopasowana reguła z rules.conf lub polityka blokowania, jak `(block_all)`/`(no_rules)`), `none` (nic nie dopasowano). Niepoprawne wpisy są ignorowane; puste lub w całości niepoprawne = wszystkie trafienia |
 | `DEDUP_WINDOW` / `BATCH_WINDOW` / `BATCH_MAX` | `300` / `15` / `30` | Okno deduplikacji (s), okno batcha (s), maks. zdarzeń na batch |
 | `RATE_LIMIT_PER_MIN` | `18` | Maks. wiadomości na minutę; errcode WeCom `45009` dodatkowo usypia na 60 s |
 | `MAX_CONTENT` | `3800` | Maks. rozmiar wiadomości (bajty) |
@@ -442,6 +447,7 @@ Hardening wbudowany w notifier:
 
 - **Walidacja URL webhooków przy starcie** — każdy skonfigurowany webhook musi być `https://`, bez poświadczeń, a jego host musi być na `NOTIFIER_ALLOWED_WEBHOOK_HOSTS`.
 - **Etykieta źródła** — każde powiadomienie ma prefiks `src: <etykieta>`, co odróżnia agregacje z wielu serwerów.
+- **Powiadomienia z wersją** — nagłówek każdego powiadomienia, `--check`, `--test` i startowa linia demona podają wersję php-guard, z którą notifier został dostarczony. Wersja jest templatowana z `GUARD_VERSION` z `guard.c` w czasie budowy paczki, więc notifier i rozszerzenie zawsze mają ten sam ciąg (kopia z checkoutu zgłasza `(dev)`).
 - **Exfil guard** — treść wysyłana na zewnętrzny webhook jest domyślnie zminimalizowana: pominięte args i backtrace, usunięty query string URI, zredagowane wartości wyglądające na sekrety.
 - **Escapowanie markdown** — każde pole wstawiane do wiadomości markdown WeCom jest escapowane, więc sfałszowany `User-Agent`/`REMOTE_ADDR` nie wstrzyknie markdownu do klienta WeCom admina.
 - **Backpressure** — pełna kolejka wewnętrzna gubi zdarzenia z ostrzeżeniem rate-limitowanym, zamiast blokować lub rosnąć bez ograniczeń.

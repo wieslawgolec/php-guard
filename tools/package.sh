@@ -311,7 +311,7 @@ if [[ "$SOURCE_MODE" -eq 1 ]]; then
 
   # Include the files needed to rebuild this package
   mkdir -p "$SRC_STAGE"
-  cp guard.c config.m4 "$SRC_STAGE/"
+  cp guard.c config.m4 guard-notifier.py notifier.env.example "$SRC_STAGE/"
   cp -r packaging "$SRC_STAGE/"
   # Keep the packaging script itself so the source is self-contained
   mkdir -p "$SRC_STAGE/tools"

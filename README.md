@@ -165,14 +165,17 @@ sudo phpenmod -v 8.6 guard
 
 ## Repository Contents
 
-* `guard.c` – main C extension source
-* `config.m4` – Autotools configuration
-* `build.sh` – multi-version build script
-* `tools/package.sh` – generates the Ubuntu packages (`phpX.Y-guard`)
-* `guard-notifier.py` – WeCom notifier daemon (`--test` / `--check` modes)
-* `notifier.env.example` – example environment file for the notifier
-* `docs/` – detailed documentation in English, Polish, and Chinese
-* `packaging/` – packaging templates (`guard.ini`, `rules.conf`, `whitelist.conf`, `logrotate.conf`, `notifier.service.in`, `install-notifier.sh`, etc.)
+For installation, see the [APT guide](docs/APT-INSTALL.md). For a visual overview of the modes, see the [illustrated guide](docs/illustrated-guide.md). The [documentation](docs/) is available in English, Polish and Chinese.
+
+Run these checks from the repository root.
+
+| Task | Start here | How to check |
+| --- | --- | --- |
+| Change the extension or build configuration | [`guard.c`](guard.c), [`config.m4`](config.m4) | [`.github/workflows/test.yml`](.github/workflows/test.yml) |
+| Check the build helpers | [`build.sh`](build.sh), [`Makefile`](Makefile) | `bash tests/build-helper.sh`, `bash tests/make-build.sh` |
+| Check PHP-FPM and Apache | [Docker smoke test](tests/sapi-smoke.sh) | `bash tests/sapi-smoke.sh 8.3` (optional, requires Docker) |
+| Build an Ubuntu package | [Package script](tools/package.sh), [templates](packaging/) | On a PHP 8.3 build host, run `bash tools/package.sh --source 8.3`, then `bash tests/check-deb.sh pkg/*.deb 8.3` with exactly one DEB in `pkg/`. |
+| Configure WeCom notifications | [Notifier](guard-notifier.py), [sample settings](notifier.env.example) | `python3 guard-notifier.py --check` validates the configuration offline. |
 
 ## Support the project
 

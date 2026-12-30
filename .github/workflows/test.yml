@@ -143,6 +143,13 @@ jobs:
     name: ubuntu-20.04 (PHP ${{ matrix.php }}, ${{ matrix.zts && 'ZTS' || 'NTS' }})
     runs-on: ubuntu-latest
     container: ubuntu:20.04
+    # Container jobs run `run:` steps under sh (dash on focal) by default,
+    # where `set -o pipefail` and $'\r' are illegal — pin bash, which the
+    # ubuntu:20.04 image ships, so the steps behave exactly like the
+    # hosted rows.
+    defaults:
+      run:
+        shell: bash
     strategy:
       fail-fast: false
       matrix:

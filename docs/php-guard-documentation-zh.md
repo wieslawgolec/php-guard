@@ -1,6 +1,6 @@
 # php-guard — PHP 安全防护扩展
 
-**版本 0.0.3-alpha**
+**版本 0.0.4-alpha**
 **作者：** Wieslaw Golec (wieslawgolec@crazysales.com.au)  
 **仓库：** https://github.com/wieslawgolec/php-guard  
 **APT 仓库：** https://github.com/wieslawgolec/php-guard-apt  
@@ -34,6 +34,7 @@ php-guard 拦截以下内部函数：
 - `proc_open`、`popen`、`pcntl_exec`
 - `putenv`、`dl`、`assert`
 - `mail`、`mb_send_mail`（第 5 参数的 sendmail 参数注入；`mb_send_mail` 在 mbstring 于 guard 之后加载时，于首个请求惰性钩住）
+- `imap_open`（仅在加载了 `imap` 扩展时存在；其 mailbox 参数会传入 c-client，后者可能将其交给 `rsh`/`ssh` — CVE-2018-19518。当 `imap` 已加载时钩子在启动时安装，否则在每次请求时重试，与 `mb_send_mail` 相同）
 - `eval()`（通过 `zend_compile_string` 钩子）
 
 每次调用都会记录详细日志。根据配置的模式（及匹配的目录策略）可以：
@@ -53,11 +54,11 @@ php-guard 拦截以下内部函数：
 | 8.0 – 8.1         | `(zend_string *, const char *)`                            | 完整支持                 |
 | 8.2 – 8.7 (master)| `(zend_string *, const char *, zend_compile_position)`     | 签名相同，无需修改代码   |
 
-扩展已针对 8.6（当前 GA）和 8.7 git master 进行测试。
+扩展已针对 8.6（当前 GA）和 8.7 git master 进行测试。CI 矩阵在 7.0 至 8.7 的每个版本上以 **NTS 和 ZTS 两种构建**分别构建并运行功能测试套件（`phpts: ts` 选择 setup-php 的线程安全构建；构建后的 `PHP_ZTS` 断言确保每个 ZTS 行确实运行线程化 SAPI）。
 
 ## 功能特性
 
-- 钩住列出的危险函数和 `eval()`，包括 `mail()`/`mb_send_mail()`（它们的第 5 参数是 sendmail 参数注入向量，也是 `putenv()`/`LD_PRELOAD` 链的接收者）。
+- 钩住列出的危险函数和 `eval()`，包括 `mail()`/`mb_send_mail()`（它们的第 5 参数是 sendmail 参数注入向量，也是 `putenv()`/`LD_PRELOAD` 链的接收者）以及 `imap_open()`（CVE-2018-19518；只要加载了 `imap` 扩展即被钩住）。
 - 三种主要运行模式外加显式 `none`/`disabled` 状态。
 - 通过 `policy.d/` 实现目录策略（INI 风格文件按路径前缀覆盖模式和 allow-log；最长匹配优先）。
 - 扩展的规则/白名单语法：可选 `field=pattern` 条件（`file`、`backtrace_file`、`header`、`header.<Name>`、`user_agent`），支持 glob 通配符和引号包裹的值；条件之间为 AND；经典两字段规则完全兼容。
@@ -66,17 +67,22 @@ php-guard 拦截以下内部函数：
 - 每请求日志行数上限（`guard.max_log_lines_per_request`，默认 1000）；达到上限后发出一个 `TRUNCATED` 行，后续行被抑制。
 - 日志文件大小上限（`guard.max_log_size`，默认 104857600 = 100 MiB）；超过上限后跳过写入并发出一次警告，直到文件被轮转。
 - 参数长度上限（`guard.max_arg_length`，默认 65536 = 64 KiB）：限定用于正则匹配和日志记录的字符串；在阻断模式下超限捕获会以合成规则 `(oversize_args)` 阻断（fail-closed），日志中的截断捕获带有显式的 ` ...[guard:TRUNCATED]` 标记。
-- 当 `guard.backtrace=1` 且 SAPI 为 `cli`/`phpdbg` 时，日志行附带 CLI 上下文（`[cli:user=…,script=…,parent=…]`）。
+- 当 `guard.backtrace=1` 或 `guard.backtrace_log=1` 且 SAPI 为 `cli`/`phpdbg` 时，日志行附带 CLI 上下文（`[cli:user=…,script=…,parent=…]`）。
 - `guard_reload()` 由 `guard.allow_runtime_reload` 控制（默认 `0`）。
-- 当 `ffi.enable=true`，或加载了 `imap` / `mailparse` 时发出启动警告（这些是 hook 列表未覆盖的绕过面 — 参见已知限制）；另对 `mail()` 第 5 参数的 sendmail 参数注入面发出警告。
+- 启动警告：当 `ffi.enable=true`（`FFI::cdef()` 可绕过钩子）、加载了 `imap` 扩展（`imap_open()` 已被钩住，但其 mailbox 参数是已知的 RCE 向量 — 警告要求用规则或目录策略覆盖它）、加载了 `mailparse`（属于 `sendmail`/`LD_PRELOAD` 攻击面）时；另有一条提示指出 `block_pattern` 是尽力而为的拒绝列表，以及当 `block_pattern` 在 `empty_rules_action=allow` 且无可用规则下运行时的警告（此时所有被钩住的调用都会被放行）。
 - `guard.empty_rules_action`（`allow` / `block` / `log`）控制无可用规则时的行为（**默认 `block`** — fail-closed）。
 - 可选的独立允许日志文件。
 - 规则文件 mtime 变化时自动重新加载（在 RINIT 中检查）。
-- 规则、白名单与策略文件的加固加载：`O_NOFOLLOW`、按 `guard.policy_owner` / `guard.policy_group` 校验属主/属组、拒绝全局可写及非普通文件、4 MiB 大小上限。
-- 小规则集快速路径；≥ 200 条规则时使用哈希索引。
-- ZTS 构建下的规则访问线程安全（互斥锁保护）。
+- 规则、白名单与策略文件的加固加载：`O_NOFOLLOW`、按 `guard.policy_owner` / `guard.policy_group` 校验属主/属组、拒绝全局可写及非普通文件、4 MiB 大小上限。`guard.policy_dir` **目录本身**也接受相同的属主/属组与全局可写检查（在共享主机上，全局可写的策略目录会允许在加载过程中替换文件）；目录缺失时静默跳过。
+- 目录策略理解与 `php.ini` 相同的 `guard.mode` 词汇 — `log`、`block_all`、`block_pattern`、`none` / `disabled`。
+- 小规则集快速路径；≥ 200 条规则时使用哈希索引。单条 `*`（任意函数）规则不再禁用索引：通配规则保存在一个小型的旁路列表中，在哈希查找之后遍历。
+- ZTS 构建下的规则访问线程安全（互斥锁保护；线程间共享的标志为 C11 原子量）。
 - 额外的进程级互斥锁用于序列化日志写入。
-- 改进的转义（`\n`、`\r`、`\t`、`\\`、`|`、`\0`、`<`、`>`、`?`）。
+- 日志字段转义（`\n`、`\r`、`\t`、`\\`、`|`、`\0`、`<`、`>`、`?`，以及其他所有 C0 控制字符和 DEL 均写作 `\xNN`），因此精心构造的参数既无法伪造日志行，也无法向 `tail -f`/`less`/`journalctl` 注入终端转义序列。
+- `guard.log_request_vars=1`：BLOCK 行捕获 `$_GET`/`$_POST`/`$_COOKIE`；形似机密的键在值到达日志**之前**即被脱敏 — 替换为描述该值形态的 POSIX ERE（`password=[a-z0-9]{7}`），可直接粘贴进白名单规则。
+- `guard.redact_putenv`（默认开启）：变量名形似机密的 `putenv()` 参数在日志中以同样的 ERE 形态替代其值（`SECRET=[A-Za-z0-9]{6}`）；规则匹配始终看到原始参数。
+- `guard.backtrace_log=1`（每条被记录行附带帧列表）、`include`/`require`（`guard.include_hook=1`）与 `error_log()`（`guard.error_log_hook=1`）的仅日志可见性钩子、ISO-8601 UTC 毫秒时间戳，以及跨主机、跨启动唯一的 `request_id`。
+- `guard.log_channel=file|syslog|both`：BLOCK 事件可额外（或独占地）发送到 syslog；当没有 syslog 守护进程监听 `/dev/log` 时会发出一次性警告，因此配置错误的通道不会静默丢失事件。
 - 正则编译失败时发出警告（规则被忽略）。
 - 可选企业微信 Webhook 通知器（支持去重、批量、限流、来源标注 `src: …`、机密值脱敏 exfil guard 与 webhook 主机白名单）。
 - 默认规则路径：`/etc/php-guard/<PHP_MAJOR.MINOR>/rules.conf`
@@ -135,8 +141,11 @@ sudo chmod 0755 /etc/php-guard/8.6/policy.d
 - 默认 `whitelist.conf`，安装到 `/etc/php-guard/<版本>/whitelist.conf`（无激活条目 — fail-closed）
 - logrotate 配置片段，安装到 `/etc/logrotate.d/php<版本>-guard`（每日轮转，保留 14 份，压缩；如运行 PHP-FPM 请取消 `postrotate` 钩子的注释）
 - fail2ban 过滤器，安装到 `/etc/fail2ban/filter.d/php<版本>-guard.conf`（按版本安装，如同 logrotate 片段；可用于封禁产生 BLOCK 事件的主机 — 参见"syslog 通道与 fail2ban"）
+- 企业微信通知器材料，位于 `/usr/share/php-guard/<版本>/`（`guard-notifier.py`、模板化的 `notifier.env.example`、`php<版本>-guard-notifier.service` 单元以及 `install-notifier.sh`）— 在运行安装器之前，`/etc` 中不会出现任何与通知器相关的内容，也不会启用任何服务；参见[以 systemd 服务安装](#以-systemd-服务安装ubuntu-软件包)
 - postinst 通过 `phpenmod` 为所有 SAPI 启用模块
 - prerm 通过 `phpdismod` 禁用模块
+
+软件包在 `/etc` 下提供的每个文件（`guard.ini`、`rules.conf`、`whitelist.conf`、logrotate 片段和 fail2ban 过滤器）都注册为 dpkg **conffile**，因此软件包升级绝不会静默替换已编辑的配置：未修改的文件就地更新，已修改的文件会得到 dpkg 的标准提示（默认保留你的版本），非交互式升级则保留你的文件并将新的默认版本保存为 `<file>.dpkg-dist`。详见 [APT 指南](APT-INSTALL.md#configuration-files-survive-upgrades)。
 
 默认 `guard.mode=log` 安全。生产 `block_pattern` 的默认 `guard.empty_rules_action=block` 已是 fail-closed。详见 [安全注意事项](#安全注意事项)。
 
@@ -150,6 +159,27 @@ sudo make install
 ```
 
 或使用 `build.sh`。安装 `guard.so` 并通过 `phpenmod` 启用。
+
+`./configure` 会在构建开始前验证平台要求：
+
+- **必须有** `pthread.h` 和可用的 `pthread_mutex_lock`（日志写入锁在所有构建中都使用，不限于 ZTS）；仅当 libc 自身不提供该符号时才添加 `-lpthread`（glibc ≥ 2.34 自带）。
+- 探测 `sys/random.h` / `sys/syscall.h`：当 `getrandom(2)` 路径无法编译时，configure 会警告 `request_id` 将改用 `/dev/urandom`，而不是等到稍后才失败。
+
+#### 源码结构
+
+| 文件 | 内容 |
+|------|------|
+| `guard.c` | 模块入口、INI 表、函数钩子、`guard_check_block()`、`request_id` |
+| `guard_log.c` | 字段转义、日志文件与 syslog 写入器、请求变量捕获及机密脱敏 |
+| `guard_policy.c` | 加固的文件打开、目录策略、策略文件的 INI 解析 |
+| `guard_rules.c` | 规则语法、加载、索引与匹配 |
+| `guard_internal.h`（以及每个模块各一个头文件） | 共享类型、全局变量与原型 |
+
+`config.m4`、`build.sh` 和 `tools/package.sh` 会构建并打包全部四个源文件。
+
+#### 开发流程
+
+每个克隆执行一次 `make hooks`：它将 `git config core.hooksPath` 指向 `.githooks`，此后每次提交都会运行 `.githooks/pre-commit`，用 `clang-format`（样式见 `.clang-format`）格式化已暂存的 `.c`/`.h` 文件中**被修改的行**并重新暂存。未被改动的代码永远不会被重新格式化，钩子只读取已暂存的内容，缺少 `clang-format` 时仅发出警告而不会导致提交失败（设置 `GUARD_STRICT_FORMAT=1` 可使其失败）。
 
 ## 配置
 
@@ -176,6 +206,7 @@ guard.max_arg_length=65536
 guard.include_hook=0
 guard.error_log_hook=0
 guard.log_request_vars=0
+guard.redact_putenv=1
 guard.log_channel=file
 ```
 
@@ -199,6 +230,7 @@ guard.log_channel=file
 - `guard.include_hook` → `0`（关闭；`1` 启用 include/require 的仅日志可见性）
 - `guard.error_log_hook` → `0`（关闭；`1` 启用 error_log() 的仅日志可见性）
 - `guard.log_request_vars` → `0`（关闭；`1` 在 BLOCK 行上捕获 `$_GET`/`$_POST`/`$_COOKIE`）
+- `guard.redact_putenv` → `1`（开启；`1` 在日志中以 ERE 形态替换变量名形似机密的 `putenv()` 参数的值，`0` 原样记录值 — 匹配始终看到原始参数）
 - `guard.log_channel` → `file`（`file` / `syslog` / `both`）
 
 `guard.empty_rules_action` 控制 `block_pattern` 模式下无可用规则时的行为（**默认 `block`** — fail-closed）：
@@ -221,6 +253,20 @@ guard.log_channel=file
 - 在阻断模式下，调用以合成规则 `(oversize_args)` 被阻断 — 超过上限的捕获无法可靠求值，因此调用 fail-closed；
 - 在 `log` 模式下不阻断任何调用，仅记录截断后的捕获。
 
+`guard.log_request_vars` / `guard.redact_putenv` — 机密脱敏。这两个设置都不影响**匹配**：规则和白名单始终对原始参数求值。脱敏仅作用于写入日志的副本，它把机密值替换为描述该值形态的 POSIX ERE 片段，因此可以直接从 BLOCK 行写出白名单规则，而无需猜测值：
+
+| 观察到的值 | 记录为 |
+|------------|--------|
+| `hunter2`（小写字母数字） | `[a-z0-9]{7}` |
+| `d41d8cd98f00b204e9800998ecf8427e`（小写十六进制 — 属字母数字，因此使用通用字符类） | `[a-z0-9]{32}` |
+| `3F2A9c7d41b8e6052d7a9ccb1f3e8a04`（大小写混合十六进制） | `[A-Za-z0-9]{32}` |
+| `aBc-123_xyz`（base64url 风格令牌） | `[A-Za-z0-9_-]{11}` |
+| JWT（三个以点分隔的段） | `[A-Za-z0-9_-]+.[A-Za-z0-9_-]+.[A-Za-z0-9_-]+` |
+| `P@ssw0rd!`（可打印特殊字符，最多 8 个不同字符） | `[A-Za-z0-9@!]{8}` |
+| 空值 | `(redacted:empty)` |
+
+超过 4096 字节的捕获使用开区间（`{4096,}`），因为该值可能已被 `guard.max_arg_length` 截断。含空白或不可打印字节的值回退为 `[^[:space:]]{N}` / `.{N}`。当键名转为小写后包含 `password`、`passwd`、`pwd`、`pass`、`secret`、`token`、`apikey`、`api_key`、`auth`、`authorization`、`credential`、`private`、`session`、`sessid`、`csrf`、`key`、`jwt`、`preload` 之一（有意采用子串匹配 — `monkey` 也会被脱敏），或长度达到 256 个字符及以上时，该键被视为机密。启用 `guard.redact_putenv=1` 后，同一测试也应用于 `putenv("NAME=VALUE")` 参数的变量**名**：`putenv("SECRET=abc123")` 记录为 `SECRET=[A-Za-z0-9]{6}`，而规则仍看到 `SECRET=abc123`。设置 `guard.redact_putenv=0` 可原样记录 `putenv()` 的值。
+
 ## 目录策略
 
 位于 `guard.policy_dir`（默认 `/etc/php-guard/<版本>/policy.d`）。INI 格式：
@@ -233,8 +279,10 @@ guard.allow_log_file=/var/log/php-guard-uploads.log
 
 - 最长匹配路径前缀优先。
 - 仅在 MINIT 加载（更改需要重新加载 FPM）。
-- 检查所有者/组权限（`policy_owner`/`policy_group`）。
-- 策略目录不得位于 `DOCUMENT_ROOT` 内。
+- 策略文件以 `O_CLOEXEC` 和 `O_NOFOLLOW` 打开（平台不支持 `O_NOFOLLOW` 时拒绝加载）。
+- 按 `guard.policy_owner` / `guard.policy_group`（默认 `root:root`）检查属主/属组 — 既针对策略文件，也针对 **`guard.policy_dir` 目录本身**；该目录为全局可写时同样被拒绝（否则在共享主机上，文件可能在列出目录与打开之间被替换）。无法解析属主/属组，或策略目录位于 `DOCUMENT_ROOT` 内，会中止策略加载；目录缺失时静默跳过（不加载任何策略）。
+- `guard.mode` 接受与 INI 设置相同的词汇：`log`、`block_all`、`block_pattern` 以及 `none` / `disabled`，因此策略可以为某一路径关闭 guard — 请将 `policy.d` 视为可信计算基的一部分。策略文件中无效的 `guard.mode` 会发出警告并导致整个文件被忽略（该路径保持基础模式）；`php.ini` 中无效的 `guard.mode` 则 fail-closed 为 `block_all`。
+- `path` 必须是绝对前缀（规范化后不带末尾斜杠）。
 
 推荐用于对不受信任目录应用 `block_all`。
 
@@ -272,7 +320,7 @@ shell_exec  .*
 函数名  参数模式  [field=pattern ...] [action=log|block]
 ```
 
-- 第一个 token：函数名或 `*`（通配）。
+- 第一个 token：函数名或 `*`（任意被钩住的函数）。通配规则保存在一个小型的旁路列表中，在按函数的哈希查找之后遍历，因此单条 `*` 规则不再使整个规则集退回线性扫描；fail-safe 顺序得以保留（阻断规则仍然优先于匹配的 `action=log` 规则）。
 - 第二个 token：参数模式（POSIX ERE），或 `*` 跳过参数检查。
 - 后续 token：可选条件，外加至多一个 `action=` token。
 - `action=log` 将规则标记为仅日志：命中时把规则文本记入 guard 日志并**允许**调用 — 这是从 `log` 到 `block_pattern` 分阶段推进的路径（一次提升一条规则）。`action=block` 是默认。命中的 `action=log` 规则永远不会遮蔽阻断规则：只要任何阻断规则命中同一调用，无论规则在文件中的顺序如何，调用都会被阻断（fail-safe）。畸形的 `action` 值会拒绝整行。
@@ -299,7 +347,11 @@ system *    backtrace_file=*/eval/*.php
 exec  (.*)  header.User-Agent=*curl*  header.X-Requested-With=XMLHttpRequest
 exec  *     header=*internal-proxy*
 exec  "(.*)(&& |\|\| |;)(.*)"  header.User-Agent="*Mozilla*Windows*"
+imap_open  \{.*rsh=
+imap_open  \{
 ```
+
+最后两行用于覆盖 `imap_open()`（仅在加载了 `imap` 扩展时有效）：mailbox 参数最先被字符串化，因此 `imap_open  \{.*rsh=` 阻断会使 c-client 启动 `rsh`/`ssh` 的 mailbox（CVE-2018-19518 向量），`imap_open  \{` 阻断所有 mailbox。同样的行写入 `whitelist.conf` 即可在 `block_all` 目录中放行匹配的 mailbox。
 
 匹配语义（规则和白名单均适用）：
 
@@ -353,7 +405,7 @@ exec  "(.*)(&& |\|\| |;)(.*)"  header.User-Agent="*Mozilla*Windows*"
 ## 日志格式
 
 ```
-[2026-12-24T15:00:00.123Z] | 12345 | 12345-1703250000123456 | 192.168.1.100 | example.com | /index.php | GET | Mozilla/5.0 | exec | ls \| grep foo | /var/www/app.php:42 | BLOCK\t(.*) (;|\||&&|\$\(|`)(.*)\t@index.php:12 >> handle@/var/www/app.php:38 >> exec@/var/www/app.php:42\tGET[cmd=shell_exec] POST[password=***]
+[2026-12-24T15:00:00.123Z] | 12345 | 12345-1703250000123456 | 192.168.1.100 | example.com | /index.php | GET | Mozilla/5.0 | exec | ls \| grep foo | /var/www/app.php:42 | BLOCK\t(.*) (;|\||&&|\$\(|`)(.*)\t@index.php:12 >> handle@/var/www/app.php:38 >> exec@/var/www/app.php:42\tGET[cmd=shell_exec] POST[password=[a-z0-9]{7}]
 ```
 
 12 个 `|` 分隔字段；最后字段包含制表符分隔的值：`action`、`rule`、`backtrace`，随后（仅在启用 `guard.log_request_vars=1` 的 BLOCK 行上）是请求变量捕获，最后是 referer（`HTTP_REFERER`，无则为 `-`/空）。末尾的制表符字段只会追加、从不插入，因此 `|` 字段数 — 以及针对它编写的每个解析器 — 保持不变；旧日志行只是尾部字段更少。
@@ -368,10 +420,11 @@ exec  "(.*)(&& |\|\| |;)(.*)"  header.User-Agent="*Mozilla*Windows*"
 
 - 格式：`GET[k=v, ...] POST[...] COOKIE[...]`；每组最多 16 对。
 - 整个字段受 `guard.max_arg_length` 约束，被截断时带有 ` ...[guard:TRUNCATED]` 标记。
-- 形似机密的键（`password`、`passwd`、`pwd`、`pass`、`secret`、`token`、`apikey`/`api_key`、`auth`、`authorization`、`credential`、`private`，以及过长无法检查的键）的值在到达日志之前就被脱敏为 `***`。
-- 值与其他字段一样被转义；非标量值渲染为 `<value>`。
+- 形似机密的键（`password`、`passwd`、`pwd`、`pass`、`secret`、`token`、`apikey`/`api_key`、`auth`、`authorization`、`credential`、`private`、`session`、`sessid`、`csrf`、`key`、`jwt`、`preload`，以及过长无法检查的键）绝不会以明文进入日志：其值被替换为该值的 **POSIX ERE 形态**（`POST[password=[a-z0-9]{7}]`、`token=[A-Za-z0-9]{32}`、JWT 为三段形态 — 见[配置](#配置)中的表格），因此白名单规则可以直接从 BLOCK 行粘贴而来。该形态绝不包含反斜杠、空格或逗号，因此不会破坏以 `, ` 分隔的字段格式。
+- 值与其他字段一样被转义；非标量值渲染为 `<value>`。含有嵌入 NUL 字节的值会完整记录到上限为止（转义器收到精确长度，因此 NUL 之后的内容不会丢失）。
+- `putenv()` 调用以同样方式脱敏：当变量名形似机密时，记录的参数为 `NAME=<ERE 形态>`（`SECRET=[A-Za-z0-9]{6}`），而规则匹配仍看到原始值。由 `guard.redact_putenv` 控制（默认 `1`）。
 
-转义：`\n`、`\r`、`\t`、`\\`、`|`、`\0`、`<`、`>`、`?`。
+写入日志前转义：`\n`、`\r`、`\t`、`\\`、`|`、`\0`、`<`、`>`、`?`；其他所有 C0 控制字符及 DEL 写作 `\xNN`（ESC 变为 `\x1b`）。
 
 最后字段中的特殊值：
 
@@ -381,7 +434,7 @@ exec  "(.*)(&& |\|\| |;)(.*)"  header.User-Agent="*Mozilla*Windows*"
 
 ### CLI 上下文
 
-当 `guard.backtrace=1` 且 SAPI 为 `cli` 或 `phpdbg` 时，**每一**条目（包括通常无帧列表的 LOG/ALLOW）的回溯字段都会附带：
+当 `guard.backtrace=1` 或 `guard.backtrace_log=1` 且 SAPI 为 `cli` 或 `phpdbg` 时，**每一**条目（包括通常无帧列表的 LOG/ALLOW）的回溯字段都会附带：
 
 ```
 [cli:user=root(sudo:alice),script=/var/www/cron/job.php,parent=cron]
@@ -414,6 +467,8 @@ fail2ban 本身不是软件包依赖：只有在你启用 jail 时过滤器才�
 
 过滤器匹配 `REMOTE_ADDR` 字段（`<HOST>`）中含客户端 IP 的 `| BLOCK |` 行。Guard 的字段转义（字段内的字面 `|` 变为 `\|`）保证了未转义的 ` | BLOCK\t` 分隔符只能来自日志写入者，伪造的参数无法伪造 BLOCK 行。CLI 运行在该字段记录 `-`，永不匹配。
 
+**不会静默丢失。** `openlog()` 和 `syslog()` 从不报告失败，因此在 `syslog`/`both` 模式下，缺失的 syslog 守护进程会悄悄丢弃每一个 BLOCK 事件。因此首次向 syslog 写入时会探测一次 `/dev/log`，当没有进程监听时向 PHP 错误日志发出一次性 `E_WARNING`（"no syslog daemon is listening on /dev/log; syslog events will be dropped"）。该警告只发出一次：之后启动的守护进程仍会收到事件（glibc 会重试连接）。
+
 ## 企业微信通知器
 
 参见 `guard-notifier.py` 和 `notifier.env.example`。通知器是独立进程，tail 守护日志并将事件转发到企业微信 webhook — 不要合并到 PHP 请求路径。
@@ -436,7 +491,7 @@ fail2ban 本身不是软件包依赖：只有在你启用 jail 时过滤器才�
 | `MAX_CONTENT` | `3800` | 消息最大大小（字节） |
 | `NOTIFIER_SOURCE_LABEL` | 空 | 硬编码的 `src: …` 来源标签；为空时自动解析（主机名 → FQDN → `HTTP_HOST` → `REMOTE_ADDR`） |
 | `NOTIFIER_LANG` | `en` | 通知器自身输出（`--check`/`--test`、错误消息）及 WeCom 通知内静态标签的消息语言：`en`（默认）、`zh`（中文）、`pl`（波兰语）。可被 `--lang` 命令行参数覆盖。事件数据（函数名、URL、规则、动作）永不翻译 |
-| `NOTIFIER_EXFIL_GUARD` | `1` | 开启 exfil guard：脱敏形似机密的值（`password=`、`token=`、`api_key=` 等 → `***`）并剥离 URI 查询串 |
+| `NOTIFIER_EXFIL_GUARD` | `1` | 开启 exfil guard：脱敏形似机密的值（`password=`、`token=`、`api_key=` 等 → `***`）并剥离 URI 查询串。扩展已脱敏为 ERE 形态的值（`password=[a-z0-9]{7}`）按原样转发 — 再次遮盖会破坏编写规则的提示 |
 | `NOTIFIER_INCLUDE_ARGS` | `0` | 通知中包含 `args:`（exfil guard 开启时默认省略） |
 | `NOTIFIER_INCLUDE_BACKTRACE` | `0` | 通知中包含 `bt:` |
 | `NOTIFIER_INCLUDE_URI_QUERY` | `0` | 包含（已脱敏的）URI 查询串 |
@@ -659,7 +714,7 @@ Ubuntu 软件包附带示例 `/etc/logrotate.d/php<版本>-guard` 配置片段�
 
 ### 日志注入和 CRLF
 
-`guard_escape()` 在写入日志前转义 `\n`、`\r`、`\t`、`\\`、`|`、`\0`、`<`、`>` 和 `?`。这保留了 `|` 分隔字段结构，防止从包含换行的字段伪造日志记录。下游解析器不应将字段内已转义的 `\n` 序列视为记录分隔符 — 它是字面文本。
+`guard_escape()` 在写入日志前转义 `\n`、`\r`、`\t`、`\\`、`|`、`\0`、`<`、`>` 和 `?`，并将其他所有 C0 控制字符（0x01–0x1f）以及 DEL 写作 `\xNN` — 尤其是 ESC（`\x1b`），它是针对 `tail -f`、`less` 和 `journalctl` 的终端注入向量。这保留了 `|` 分隔字段结构，防止从包含换行的字段伪造日志记录。下游解析器不应将字段内已转义的 `\n` 序列视为记录分隔符 — 它是字面文本。字节 `0x80`–`0xff`（非 UTF-8 载荷）原样通过，因此请将日志视为字节流而非 UTF-8。
 
 Webhook 通知器负责其自身的内容转义（如果转发原始日志行）。当前 `guard-notifier.py` 构建 WeCom markdown 并对每个插入字段进行转义（反引号、星号、方括号、圆括号），同时截断和限流 — 如更改消息格式请与 WeCom API 核实。
 
@@ -670,23 +725,24 @@ Webhook 通知器负责其自身的内容转义（如果转发原始日志行）
 php-guard 钩住固定列表的内部函数和 `eval()`。以下已知执行汇**未**被钩住：
 
 - `error_log()` — 以消息类型 1 调用时可用于 `LD_PRELOAD` 风格攻击（参见上文 "`putenv` / `LD_PRELOAD` 链"）。它太常用于普通诊断，不适合放入可阻断的钩子列表；可用 `guard.error_log_hook=1` 启用仅日志可见性。
-- `imap_open()` — CVE-2018-19518 风格的 RCE，通过构造的邮箱字符串。加载 `imap` 扩展时发出启动警告。
 - `FFI::cdef()` — 仅在 `php.ini` 中 `ffi.enable=true` 时可用于 web 请求。默认 `preload` 阻止它。当 `ffi.enable` 为 `true` 时扩展发出启动警告。
 - `ReflectionFunction` — 反射 API，本身不是执行汇。只有与其他原语结合才可利用。
 - `create_function()` — 仅 PHP 7.x；在 PHP 8.0 中移除。
-- `include` / `require` 攻击者控制的文件 — 这是独立的代码执行路径，超出扩展范围。`eval()` 被钩住；`include`/`require` 未。
+- `include` / `require` 攻击者控制的文件 — 这是独立的代码执行路径，超出**可阻断**钩子的范围。`eval()` 被钩住；`include`/`require` 仅有仅日志可见性钩子 `guard.include_hook=1`。
+
+`imap_open()`（CVE-2018-19518 — mailbox 字符串传入 c-client，后者可能调用 `rsh`/`ssh`）自 0.0.4-alpha 起**已**被钩住，只要加载了 `imap` 扩展即生效：规则匹配字符串化后的 mailbox 参数（示例见[规则与白名单格式](#规则与白名单格式)）。因此加载 `imap` 时发出的启动警告要求用规则或目录策略覆盖它，而不再将其称为未覆盖的执行汇。
 
 **钩子列表无法完整。** 内部函数的拒绝列表总是有绕过。扩展不声称自己是沙盒或完整的执行过滤器。
 
 ### `putenv` / `LD_PRELOAD` 链
 
-`putenv()` **已**被钩住。`mail()`、`mb_send_mail()` 和 `error_log()` **未**。链路是：
+`putenv()`、`mail()` 和 `mb_send_mail()` **已**被钩住（可阻断）。`error_log()` **不可**阻断 — 它只有可选的仅日志钩子 `guard.error_log_hook=1`。链路是：
 
 1. 攻击者调用 `putenv("LD_PRELOAD=/path/to/evil.so")`。
 2. 攻击者调用 `mail()`（或 `mb_send_mail()` 或 `error_log(..., 1, ...)`）。
 3. `php_mail()` 启动 `sendmail_path`，它继承 `LD_PRELOAD` 并加载 `evil.so`，在 PHP 的限制之外运行攻击者的构造函数。
 
-`mail()` 和 `mb_send_mail()` 已被钩住，因此两个步骤在 guard 日志中均可见；在阻断模式下，链会在任一步骤断开（`putenv` 不会命中攻击者的白名单，且 `mail` 调用可被第 5 参数规则阻断）。
+`mail()` 和 `mb_send_mail()` 已被钩住，因此两个步骤在 guard 日志中均可见；在阻断模式下，链会在任一步骤断开（`putenv` 不会命中攻击者的白名单，且 `mail` 调用可被第 5 参数规则阻断）。启用 `guard.error_log_hook=1` 后，`error_log(..., 1, ...)` 变体至少会被记录；它永远不会被阻断。在 `guard.redact_putenv=1`（默认）下，记录的 `putenv()` 行显示的是值的 ERE 形态（对 `/tmp/evil.so` 而言是 `[a-z/.]{12}`）而非库路径，因此载荷本身不会进入日志 — 规则匹配不受影响。
 
 当三个条件同时成立时，该链可从 web SAPI（FPM、Apache mod_php、CGI）利用：`putenv()` 可调用、`sendmail_path` 处存在 sendmail 兼容二进制、攻击者可将 `.so` 写入可读路径。
 
@@ -714,7 +770,9 @@ php-guard 钩住固定列表的内部函数和 `eval()`。以下已知执行汇*
 
 ### `request_id` 唯一性
 
-`request_id` 在 RINIT 中生成为 `<boot16>-<rnd16>-<pid>-<纳秒>-<计数器>`：`/proc/sys/kernel/random/boot_id` 的前 16 个十六进制字符（每主机-启动唯一）、来自 `getrandom(2)` 的 64 个新鲜随机位（回退到 `/dev/urandom`）、pid、纳秒时间戳和每进程计数器。boot 段即使在降级的 pid/time/clock/rand 回退路径上也保证跨主机、跨启动的唯一性（否则两个主机上同一秒的相同 pid 会碰撞）；在该回退路径上，请将 `request_id` 视为关联辅助而非全局唯一主键。
+`request_id` 在 RINIT 中生成为 `<boot16>-<rnd16>-<pid>-<纳秒>-<计数器>`：`/proc/sys/kernel/random/boot_id` 的前 16 个十六进制字符（每主机-启动唯一）、来自 `getrandom(2)` 的 64 个新鲜随机位（回退到 `/dev/urandom`）、pid、纳秒时间戳和每进程计数器。boot 段即使在降级的回退路径上也保证跨主机、跨启动的唯一性（否则两个主机上同一秒的相同 pid 会碰撞）。
+
+该回退仅在 `getrandom(2)` 和 `/dev/urandom` 都失败时才可达 — 实际上意味着主机已损坏。此时随机段混合时间、pid、栈地址（由 ASLR 随机化）和 `rand()`，取代之前的 `time() ^ rand()`（glibc 上 `rand()` 以常量播种，可被轻易猜出），并且扩展发出一次性 `E_WARNING`（"request_id entropy degraded … falling back to weak sources"），使降级的进程可见。该回退仍非密码学安全：在这条路径上请将 `request_id` 视为关联辅助而非全局唯一主键，绝不可用作安全令牌。
 
 ### 仅日志可见性钩子（include/require、error_log）
 
@@ -729,26 +787,27 @@ php-guard 钩住固定列表的内部函数和 `eval()`。以下已知执行汇*
 
 ## 新上限的性能
 
-`guard.max_log_lines_per_request` 和 `guard.max_log_size` 每次日志写入增加一个整数比较，每次 `guard_open_log()` 调用增加一次 `fstat()`。在本地文件系统上每次写入的 `fstat()` 可以忽略，但每次 hook 调用增加一次系统调用。在高速率 `log` 模式下，考虑设置较低的 `max_log_lines_per_request`（如 50）以降低总写入速率。`guard.max_arg_length` 限定了每次调用最坏情况下的捕获开销（字符串化 + 转义 + 正则），在洪水场景下是更重要的上限。
+`guard.max_log_lines_per_request` 和 `guard.max_log_size` 每次日志写入增加一个整数比较，并且在启用 `guard.max_log_size` 时每次写入增加一次用于大小检查的 `fstat()` — 日志流本身按路径打开一次并保持打开（见[性能](#性能)），因此不存在每行的 open/close。`fstat()` 在本地文件系统上可以忽略。在高速率 `log` 模式下，考虑设置较低的 `max_log_lines_per_request`（如 50）以降低总写入速率。`guard.max_arg_length` 限定了每次调用最坏情况下的捕获开销（字符串化 + 转义 + 正则），在洪水场景下是更重要的上限。机密脱敏（`guard.log_request_vars`、`guard.redact_putenv`）仅作用于日志副本且仅针对形似机密的键，因此不会给规则匹配带来开销。
 
 ## 设计说明
 
 - 白名单优先于黑名单。
-- 仅当规则数达到 200 时才构建哈希表。
-- `request_id` 在 RINIT 中生成为 `<boot16>-<rnd16>-<pid>-<ns>-<计数器>`（boot_id 前缀 + 通过 `getrandom(2)`/`/dev/urandom` 获得的 64 随机位），并在 RSHUTDOWN 中释放。
+- 仅当规则数达到 200 时才构建哈希表；`*`（任意函数）规则保存在旁路列表中，在哈希查找之后遍历，而不是禁用索引。
+- `request_id` 在 RINIT 中生成为 `<boot16>-<rnd16>-<pid>-<ns>-<计数器>`（boot_id 前缀 + 通过 `getrandom(2)`/`/dev/urandom` 获得的 64 随机位；弱回退混合 pid、栈地址和 `rand()` 并警告一次），并在 RSHUTDOWN 中释放。
 - HTTP 头按请求缓存：缓存在请求首次评估 `header`/`user_agent` 条件时惰性构建，在 RSHUTDOWN 中释放；规则不需要头的请求永远不会构建它。
-- 参数和规则中的特殊字符在记录前会被转义。
+- 参数和规则中的特殊字符在记录前会被转义（所有 C0 控制字符和 DEL 写作 `\xNN`）。
 - 进程函数调用被匹配两次（原始与 shell 归一化的参数串），且仅在 `block_pattern` 模式下；在 `log`/`block_all` 中归一化副本不被使用，该通道被跳过。两个通道均受 `guard.max_arg_length` 约束。
-- ZTS 互斥锁保护所有规则表的修改与查找。
+- 机密脱敏从不作用于匹配器：规则看到的是原始的字符串化参数，ERE 形态仅为日志副本生成。
+- ZTS 互斥锁保护所有规则表的修改与查找；不加锁读取的标志（`guard_need_headers`、`guard_need_bt_file`、`guard_include_rules_present`、一次性的 `openlog()` 标志）为 C11 原子量。
 - 额外的始终可用互斥锁序列化进程内的日志写入。
 - 模块注册为 `"guard"`。
-- `guard.rules_file`、`guard.whitelist_file` 和 `guard.policy_dir` 是**可信计算基**路径。不可由 PHP worker 用户写入。`PHP_INI_SYSTEM` 阻止 `ini_set()`，但不阻止已经具有代码执行的攻击者的文件系统写入访问。加载器自身对这些文件强制执行 `O_NOFOLLOW`、属主/属组与全局可写检查以及 4 MiB 大小上限。
+- `guard.rules_file`、`guard.whitelist_file` 和 `guard.policy_dir` 是**可信计算基**路径。不可由 PHP worker 用户写入。`PHP_INI_SYSTEM` 阻止 `ini_set()`，但不阻止已经具有代码执行的攻击者的文件系统写入访问。加载器自身对这些文件强制执行 `O_NOFOLLOW`、属主/属组与全局可写检查以及 4 MiB 大小上限 — 对策略目录本身也执行相同的属主/权限检查。
 - `block_all` 是唯一不被参数混淆绕过的模式。
 - `guard_reload()` 有意默认禁用（`allow_runtime_reload=0`），以便用户空间代码无法触发重新加载。
 - 日志轮转是操作员的责任；扩展不轮转（软件包附带 logrotate 示例）。
 
 ---
 
-完整实现请参见仓库中的 `guard.c`、`config.m4`、`build.sh`、`Makefile`、`tools/package.sh`、`packaging/` 以及 `guard-notifier.py`。
+完整实现请参见上文的[源码结构](#源码结构)表 — `guard.c`、`guard_log.c`、`guard_policy.c`、`guard_rules.c` 及其头文件 — 以及仓库中的 `config.m4`、`build.sh`、`Makefile`、`tools/package.sh`、`packaging/` 和 `guard-notifier.py`。
 
 APT 仓库来源：https://github.com/wieslawgolec/php-guard-apt

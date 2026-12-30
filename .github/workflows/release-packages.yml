@@ -155,6 +155,11 @@ jobs:
       - name: Put PHP on PATH
         run: |
           echo "/usr/local/php/${{ matrix.php }}/bin" >> "$GITHUB_PATH"
+          # phpize (run by package.sh) uses the host autoconf: PHP 8.7's
+          # phpize.m4 requires autoconf >= 2.71 (focal's is 2.69), so expose
+          # the autoconf 2.72 the source build installed under deps/ — that
+          # directory exists only for the 8.7 rows, where it is needed.
+          echo "/usr/local/php/${{ matrix.php }}/deps/bin" >> "$GITHUB_PATH"
 
       - name: Ensure php-common tools are present
         run: |

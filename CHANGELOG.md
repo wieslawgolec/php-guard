@@ -73,6 +73,10 @@ All notable changes to php-guard are documented here. Format follows
     ZTS flag is picked per branch from `./configure --help`
     (`--enable-maintainer-zts` for 7.x, `--enable-zts` for 8.0+), as is
     `--without-pear`;
+  - leaves the source-built toolchain reusable: the focal CI rows put
+    the prefix's `deps/` autoconf (2.72) on PATH for the steps after the
+    build, because PHP 8.7's `phpize` template requires autoconf ≥ 2.71
+    to build `guard.so` and focal's 2.69 is too old for that too;
   - installs `php.ini-production` as the active ini — a source build
     without one displays errors on stdout, which leaks guard's
     "cannot open log file" warning (the unwritable `/var/log` default)

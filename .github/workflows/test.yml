@@ -37,6 +37,7 @@ jobs:
           tools: phpize
         env:
           phpts: ${{ matrix.zts && 'ts' || 'nts' }}
+          use_builds_cache: ${{ matrix.zts && 'false' || 'true' }}
 
       - name: Install build dependencies
         run: |

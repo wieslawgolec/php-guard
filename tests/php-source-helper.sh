@@ -17,7 +17,7 @@ set -euo pipefail
 #   - the 8.7 (git master) flow: git clone, host-toolchain checks,
 #     buildconf, and no toolchain source-builds when the host tools are
 #     already sufficient
-#   - the 8.7 flow without a host PHP (a bare ubuntu:20.04 container):
+#   - the 8.7 flow without a PHP >= 8.1 (a bare ubuntu:20.04 container):
 #     a bootstrap PHP 8.6 is built by re-invoking the script — through
 #     bash, on a deliberately non-executable copy, which is how the file
 #     is checked out (git mode 100644) and how CI runs it
@@ -402,26 +402,22 @@ printf '{"version":"8.6.9","source":[{"filename":"php-8.6.9.tar.gz","sha256":"%s
 export STUB_JSON_FILE="$tmp/json-boot" STUB_TARBALL="$tmp/php-8.6.9.tar.gz" \
        STUB_TARBALL_NAME="php-8.6.9.tar.gz"
 
-# The make stub copies the installed binaries from STUB_BIN_DIR: point it
-# at a holding dir so the host copies can be parked off PATH for the run.
-mkdir -p "$tmp/stubs"
-cp "$bin/php" "$bin/php-config" "$bin/phpize" "$tmp/stubs/"
-export STUB_BIN_DIR="$tmp/stubs"
-
 BOOT="$PREFIX2/deps/bootstrap-php"
 rm -rf "$PREFIX2"
 export STUB_PREFIX="$PREFIX2" STUB_INSTALLED_VERSION=8.7.0-dev STUB_EXT_DIR=/usr/lib/php/20261113
 export STUB_BOOTSTRAP_PREFIX="$BOOT" STUB_BOOTSTRAP_VERSION=8.6.9 \
        STUB_BOOTSTRAP_EXT_DIR=/usr/lib/php/20261112
+# The stub php on PATH now reports 8.0 — below the 8.1 floor, so the
+# bootstrap branch is taken.  The stub must STAY on PATH (rather than
+# being removed): it shadows any real PHP the runner may have — e.g.
+# setup-php's on the hosted rows — which a "no php anywhere" simulation
+# would otherwise expose (that is exactly what CI caught there).
+export STUB_PHP_VERSION=8.0.27 STUB_PHP_ZTS=0
 : > "$STUB_BUILDCONF_LOG"
 
-park="$tmp/parked"
-rm -rf -- "$park"
-mkdir -p "$park"
-mv "$bin/php" "$bin/php-config" "$bin/phpize" "$park/"
 out="$(bash "$tmp/nx/tools/build-php-source.sh" 8.7 --prefix "$PREFIX2" 2>&1)" && rc=0 || rc=$?
-mv "$park/php" "$park/php-config" "$park/phpize" "$bin/"
 unset STUB_BOOTSTRAP_PREFIX STUB_BOOTSTRAP_VERSION STUB_BOOTSTRAP_EXT_DIR
+STUB_PHP_VERSION=8.3.16
 
 [ "$rc" -eq 0 ] || fail "8.7 bootstrap flow rc=$rc: $out"
 grep -Fq "No host PHP >= 8.1 found: building bootstrap PHP 8.6 first" <<<"$out" || fail "bootstrap decision missing: $out"
@@ -430,11 +426,11 @@ grep -Fq "bootstrap PHP build requested inside a bootstrap PHP build" <<<"$out" 
   && fail "recursion guard tripped on the first bootstrap level: $out"
 grep -Fq "OK: PHP 8.6 NTS installed at $BOOT" <<<"$out" || fail "bootstrap PHP 8.6 not built: $out"
 [ -x "$BOOT/bin/php" ] || fail "bootstrap prefix not populated by make install"
-grep -Fq "Using host PHP" <<<"$out" && fail "reported a host PHP where there is none: $out"
+grep -Fq "Using host PHP" <<<"$out" && fail "took the host-PHP branch although the stub reports 8.0: $out"
 grep -Fq -- "--force" "$STUB_BUILDCONF_LOG" || fail "buildconf --force not invoked after the bootstrap"
 grep -Fq "OK: PHP 8.7 NTS installed at $PREFIX2" <<<"$out" || fail "8.7 success line missing after bootstrap: $out"
 [ -x "$PREFIX2/bin/php" ] || fail "8.7 prefix not populated"
-pass "8.7 flow: no host PHP -> bootstrap PHP 8.6 via bash re-invocation of a non-executable script"
+pass "8.7 flow: host PHP below 8.1 -> bootstrap PHP 8.6 via bash re-invocation of a non-executable script"
 
 # A stale host toolchain must trigger the toolchain source-builds — the
 # curl stub refuses the autoconf download, and build_dep turns that into

@@ -95,6 +95,7 @@ From `tools/package.sh`:
 - A logrotate snippet (`/etc/logrotate.d/php<version>-guard`) and a fail2ban filter (`/etc/fail2ban/filter.d/php<version>-guard.conf`, inactive until you define a jail)
 - `postinst` script that runs `phpenmod -v <version> -s <sapi> guard` for all SAPIs
 - `prerm` script that runs `phpdismod` on remove/upgrade
+- The WeCom notifier material under `/usr/share/php-guard/<version>/` (`guard-notifier.py`, a templated `notifier.env.example`, the `php<version>-guard-notifier.service` unit and `install-notifier.sh`). Nothing notifier-related is placed in `/etc` and no service is enabled by `apt install`; run `sudo /usr/share/php-guard/<version>/install-notifier.sh` to opt in (see the "Installing as a systemd service" section of the full documentation).
 
 Depends on `php<version>-common`. Provides the virtual package `php-guard`.
 

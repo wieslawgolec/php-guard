@@ -7,7 +7,7 @@ It supports PHP 7.0 through 8.7 (including the current git master).
 
 ## Features
 
-- Hooks dangerous functions: `exec`, `system`, `shell_exec`, `passthru`, `proc_open`, `popen`, `pcntl_exec`, `putenv`, `dl`, `assert`, `mail`, `mb_send_mail`, and `eval()`.
+- Hooks dangerous functions: `exec`, `system`, `shell_exec`, `passthru`, `proc_open`, `popen`, `pcntl_exec`, `putenv`, `dl`, `assert`, `mail`, `mb_send_mail`, `imap_open` (when the imap extension is loaded), and `eval()`.
 - **Log-only visibility hooks** (off by default): `guard.include_hook=1` records `include`/`require` of attacker-controlled paths (stream wrappers such as `php://filter`, `/tmp` staging) in the guard log — the log line shows *which* attacker path got executed; `guard.error_log_hook=1` records `error_log()` calls. Both never block, so they cannot take down a busy application.
 - Operating modes: `log`, `block_all` (unconditionally blocks before any regex — the only bypass-resistant mode), `block_pattern`, plus explicit `none`/`disabled`.
 - Secure directory policy system (`guard.policy_dir`) for per-path overrides (longest prefix match; loaded at MINIT with ownership checks and `O_NOFOLLOW`).
@@ -19,7 +19,8 @@ It supports PHP 7.0 through 8.7 (including the current git master).
 - Per-request log line cap (`guard.max_log_lines_per_request`, default 1000) with a single `TRUNCATED` line.
 - Log file size cap (`guard.max_log_size`, default 100 MiB); skips writes with a warning until rotated.
 - **Argument length cap** (`guard.max_arg_length`, default 64 KiB) — bounds the string used for regex matching and logging; in blocking modes an oversize capture is blocked with the synthetic rule `(oversize_args)` (fail-closed), and logged captures are truncated with an explicit ` ...[guard:TRUNCATED]` marker.
-- **`guard.log_request_vars=1`**: BLOCK lines capture `$_GET`/`$_POST`/`$_COOKIE` (the exploit payload usually lives there) with secret-looking keys redacted to `***` and the field bounded by `guard.max_arg_length`. Paid only when a block fires.
+- **`guard.log_request_vars=1`**: BLOCK lines capture `$_GET`/`$_POST`/`$_COOKIE` (the exploit payload usually lives there) with secret-looking keys redacted to an **ERE shape of the value** (e.g. `password=[a-z0-9]{7}`, `[0-9a-f]{32}` for hex tokens, a full three-segment shape for JWTs) — paste it straight into a whitelist rule — and the field bounded by `guard.max_arg_length`. Paid only when a block fires.
+- **`guard.redact_putenv=1` (default)**: `putenv()` arguments carry secrets too (`LD_PRELOAD`, SMTP passwords, API keys handed to child processes). When the variable name looks secret, the logged value is replaced by the same ERE shape (`SECRET=[A-Za-z0-9]{24}`); matching still sees the raw argument, so rules are unaffected. Set `guard.redact_putenv=0` to log values verbatim.
 - CLI context in logs: `[cli:user=…,script=…,parent=…]` for `cli`/`phpdbg` SAPIs (with `guard.backtrace=1` or `guard.backtrace_log=1`).
 - **`guard.backtrace_log=1`**: frame list on every logged line, not only BLOCK — the hunting mode for the default `mode=log` deployment, where the include chain that led to a webshell call matters most. Timestamps are ISO-8601 UTC with millisecond precision for unambiguous correlation with access logs/journald.
 - `guard_reload()` gated behind `guard.allow_runtime_reload` (default `0`).
@@ -69,7 +70,41 @@ Recommended posture:
 5. Leave `guard.allow_runtime_reload=0`.
 6. Treat rules files, whitelist, and `policy.d` as trusted computing base (not writable by the PHP worker).
 
-Known uncovered execution sinks include `error_log()`, `imap_open()`, `FFI` (when `ffi.enable=true`), and `include`/`require` of attacker-controlled files. `mail()` and `mb_send_mail()` are hooked (5th-parameter sendmail argument injection and the `putenv()`/`LD_PRELOAD` chain). See the full documentation for details.
+Known uncovered execution sinks include `FFI` (when `ffi.enable=true`) and `include`/`require` of attacker-controlled files (visibility-only via `guard.include_hook`). `mail()` and `mb_send_mail()` are hooked (5th-parameter sendmail argument injection and the `putenv()`/`LD_PRELOAD` chain), and `imap_open()` is hooked too — its mailbox string is a known c-client RCE vector (CVE-2018-19518). See the full documentation for details.
+
+## Rule grammar (rules.conf / whitelist.conf)
+
+The same grammar applies to `guard.rules_file` and
+`guard.whitelist_file`:
+
+```
+<function> <args-regex> [field=pattern ...] [action=log|block]
+```
+
+- `<function>` — hooked function name, or `*` (any function; wildcard
+  rules are matched with a linear pass and do not disable the
+  per-function index).
+- `<args-regex>` — POSIX ERE against the stringified arguments; `*` or
+  empty matches anything.  Quote patterns containing spaces.
+- `field=pattern` — optional ANDed conditions: `header=<glob>` (whole
+  serialized header blob), `header.<Name>=<glob>` (name
+  case-insensitive), `user_agent=<glob>`, `file=<glob>`,
+  `backtrace_file=<glob>`.  A value of exactly `*` is a no-op; inside a
+  value `*` is a glob wildcard that also matches `/`.
+- `action=log` — record the matched rule but never block (staged
+  rollout); a matching blocking rule still wins regardless of order.
+
+Examples:
+
+```ini
+exec        \b(rm|curl|wget)\b
+*           \beval\b        header.referer=*  action=log
+exec        .*              file=/var/www/cron/*     user_agent=*
+```
+
+`header.referer=*` in the second line is deliberately a no-op example of
+the `*` value; whitelist entries keyed on `header=`/`user_agent=` are
+warned about at load time (client-controlled, full bypass).
 
 ## Quick Start
 
@@ -176,6 +211,23 @@ Run these checks from the repository root.
 | Check PHP-FPM and Apache | [Docker smoke test](tests/sapi-smoke.sh) | `bash tests/sapi-smoke.sh 8.3` (optional, requires Docker) |
 | Build an Ubuntu package | [Package script](tools/package.sh), [templates](packaging/) | On a PHP 8.3 build host, run `bash tools/package.sh --source 8.3`, then `bash tests/check-deb.sh pkg/*.deb 8.3` with exactly one DEB in `pkg/`. |
 | Configure WeCom notifications | [Notifier](guard-notifier.py), [sample settings](notifier.env.example) | `python3 guard-notifier.py --check` validates the configuration offline. |
+
+## Development
+
+- **Auto-formatting on commit.**  Run `make hooks` once per clone — it
+  sets `git config core.hooksPath .githooks`, so every commit runs
+  `.githooks/pre-commit`: the **changed lines** of staged `.c`/`.h`
+  files are formatted with `clang-format` (style in
+  [`.clang-format`](.clang-format)) and re-staged before the commit
+  lands — untouched code is never reformatted.  The hook reads the
+  **staged** content (unstaged edits are never pulled into the commit)
+  and only rewrites the worktree file when it matched the staged
+  content.  If `clang-format` is not installed the commit proceeds with
+  a warning; set `GUARD_STRICT_FORMAT=1` to fail instead.
+- **Build and test.**  `make` builds for every detected PHP version
+  (`build.sh`); the CI matrix (`.github/workflows/test.yml`) runs the
+  functional tests in `tests/` on PHP 7.0–8.7 NTS plus ZTS rows for
+  8.1/8.3/8.5.
 
 ## Support the project
 

@@ -1,0 +1,31 @@
+# .clang-format — php-guard C formatting (used by .githooks/pre-commit).
+#
+# The pre-commit hook applies this style to the CHANGED LINES of staged
+# .c/.h files only (clang-format --lines=), so untouched code is never
+# reformatted and legacy style survives until a line is actually edited:
+#   - 4-space indent, no tabs
+#   - functions keep their opening brace on their own line
+#   - short if/loop bodies and one-line case labels stay on one line
+#   - long lines are NOT re-wrapped (ColumnLimit 0) — string-heavy
+#     fprintf blocks are left alone
+#   - includes are never reordered
+# Note: a full-tree run of this style would re-wrap one-liners the
+# codebase deliberately keeps (multi-statement braces, aligned
+# initializers); the hook therefore never formats unchanged lines.
+Language: Cpp
+BasedOnStyle: LLVM
+IndentWidth: 4
+ContinuationIndentWidth: 4
+TabWidth: 4
+UseTab: Never
+ColumnLimit: 0
+AlignAfterOpenBracket: DontAlign
+IndentCaseLabels: true
+AllowShortCaseLabelsOnASingleLine: true
+AllowShortIfStatementsOnASingleLine: true
+AllowShortLoopsOnASingleLine: true
+AllowShortFunctionsOnASingleLine: None
+SortIncludes: false
+PointerAlignment: Right
+MaxEmptyLinesToKeep: 1
+InsertNewlineAtEOF: true

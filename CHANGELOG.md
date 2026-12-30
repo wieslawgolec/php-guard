@@ -7,6 +7,148 @@ All notable changes to php-guard are documented here. Format follows
 
 ### Added
 
+- **Warning when the syslog channel cannot deliver.**  `openlog()` and
+  `syslog()` never report failures — with `guard.log_channel=syslog|both`
+  and no syslog daemon listening on `/dev/log`, every BLOCK event was
+  silently dropped.  The first syslog emit now probes the daemon socket
+  once and emits a one-shot `E_WARNING` ("no syslog daemon is listening
+  on /dev/log; syslog events will be dropped") so the misconfiguration
+  surfaces in the PHP error log instead of disappearing.
+
+- **Secret-value redaction shows an ERE shape instead of `***`, and
+  covers `putenv()`.**  Redacted request-variable values now render as
+  a paste-able POSIX ERE fragment describing the value — `[a-z0-9]{7}`
+  for lowercase alnum, `[0-9a-f]{32}` for hex tokens, a three-segment
+  shape for JWTs, `[A-Za-z0-9_-]{N}` for base64url-style tokens and a
+  bracket expression listing the observed special characters otherwise
+  (`[A-Za-z0-9@!]{8}`) — so a whitelist rule can be written straight
+  from a BLOCK line.  The secret-word list grows by `session`,
+  `sessid`, `csrf`, `key` and `jwt` (and `preload`, for the
+  `LD_PRELOAD` chain the documentation keeps calling out).  New
+  `guard.redact_putenv` INI flag (default on) applies the same
+  redaction to `putenv()` arguments: `SECRET=abc123` logs as
+  `SECRET=[A-Za-z0-9]{6}`, matching still sees the raw argument, and
+  `guard.redact_putenv=0` logs values verbatim.  The notifier leaves
+  already-shaped values alone instead of re-masking them to `***`.
+  Covered by `tests/test_request_vars.php` (updated expectations) and
+  the new `tests/test_putenv_redact.php` (CI runs it both with the
+  default and with `guard.redact_putenv=0`).
+
+- **`imap_open()` is now hooked.**  The README listed it as an uncovered
+  execution sink: the mailbox argument reaches c-client, which passes it
+  to `rsh`/`ssh` (CVE-2018-19518), so `IMAP_OPEN($mailbox, ...)` with a
+  crafted mailbox can execute commands.  The hook is the standard
+  `guard_hook_generic` path — rules match the stringified arguments
+  (e.g. `imap_open\s+\{.*rsh=` or a plain `imap_open\s+\{` deny rule).
+  The slot installs at MINIT when the imap extension is already loaded
+  and is retried per-request otherwise (the same mechanism as
+  `mb_send_mail`, now generalized to every hook slot).  The startup
+  warning when the imap extension is present now asks for rules to cover
+  the surface instead of calling it uncovered.
+
+- **guard.c split into modules** (internal refactor, no behaviour change):
+  `guard.c` keeps the module entry, INI table, hooks, `guard_check_block()`
+  and request-id generation; `guard_log.c` holds escaping and the log
+  file/syslog writer; `guard_policy.c` the hardened file opens, INI parsing
+  and per-directory policies; `guard_rules.c` the rule grammar, loading,
+  indexing and matching. Shared types, globals and prototypes live in
+  `guard_internal.h` plus one header per module. `config.m4`, `build.sh`
+  and `tools/package.sh` build/copy the new sources.
+- **ZTS coverage in CI.** The test matrix gains ZTS rows.
+  setup-php's `phpts` env flag (`phpts: ts`) selects its
+  prebuilt thread-safe build (the action.yml has no such *input* — a
+  `zts:` input is silently ignored with a warning — the flag must be set
+  via `env`), and those rows run the whole suite against the threaded
+  SAPI; a post-build `PHP_ZTS` assertion keeps the rows honest. Also drops
+  the dead "Install build dependencies (container rows)" step from
+  `release-packages.yml` (`matrix.container` does not exist, the step
+  could never run).
+- **Request-id and log-sanitization hardening.**  The `request_id`
+  fallback (only reachable when `getrandom(2)` *and* `/dev/urandom` both
+  fail) no longer derives from `time() ^ rand()` — `rand()` is seeded
+  with 1 by default on glibc and is trivially guessable.  It now mixes
+  the pid, a stack address (ASLR) and both `rand()` draws, and emits a
+  one-shot `E_WARNING` so the operator sees the process is degraded.
+  `guard_escape()` now escapes every C0 control and DEL as `\xNN` (ESC
+  `\x1b` was a terminal-injection vector for `tail -f`/`less`/
+  `journalctl`), reads its input as `unsigned char`, and the
+  request-variable capture on BLOCK lines passes the exact
+  `zend_string` length to the escaper — previously `strlen()` silently
+  dropped everything after the first embedded NUL of a captured value
+  (`guard_cap_args()` reports the truncated length through a new
+  `out_len` parameter, so capped copies keep the same guarantee).
+- **clang-format enforced by a pre-commit hook.**  `.clang-format`
+  (tuned to the existing style: 4-space indent, one-line short ifs and
+  case labels, no line re-wrapping) plus `.githooks/pre-commit`, which
+  formats the **changed lines** of the staged `.c`/`.h` files
+  (`clang-format --lines=` against the `git diff -U0` hunks) and
+  re-stages them on every commit once enabled with `make hooks` —
+  untouched code is never reformatted, so the legacy style survives
+  until a line is actually edited.  The hook reads staged content only
+  — unstaged work is never pulled into the commit — and warns instead
+  of failing when `clang-format` is not installed
+  (`GUARD_STRICT_FORMAT=1` to fail).  The mixed-indentation block in
+  `guard_load_dir_policies()` (3-space indent, trailing whitespace) is
+  normalised.
+- **Security model and rule grammar documented.**  `SECURITY.md` now
+  spells out what the extension hooks, what it explicitly does not do
+  (not a sandbox; matching runs on stringified arguments), its trust
+  boundaries (rules/whitelist/policy files vs. attacker-controlled
+  headers and superglobals) and its degraded modes (`request_id`
+  entropy fallback, `block_pattern` bypassability).  The README gains a
+  rule-grammar section for `rules.conf`/`whitelist.conf`, and the
+  contradictory comment above `guard_header_display_name()` is fixed
+  (the function emits all-lowercase names, not the display form).
+- **`config.m4` verifies its platform requirements.**  The extension
+  uses `pthread_mutex_t` unconditionally (the log-write lock is not
+  ZTS-only) and Linux-specific entropy sources, but configure only
+  listed the source files.  It now requires `pthread.h` and a working
+  `pthread_mutex_lock` (checked in libc first, `-lpthread` added only
+  when needed — glibc ≥ 2.34 ships pthreads in libc), probes
+  `sys/random.h`/`sys/syscall.h` and warns at configure time when the
+  `getrandom(2)` path cannot be compiled, before the build fails or the
+  runtime silently falls back to `/dev/urandom`.
+- **The policy directory itself is now owner/mode-checked.**
+  `guard_open_policy_dir()` previously verified only that the path was a
+  directory — the files inside got `O_NOFOLLOW` + owner/group +
+  world-writable checks, but a world-writable (or foreign-owned)
+  `guard.policy_dir` on a shared host allowed files to be swapped
+  between the readdir and the openat() passes.  The directory open now
+  applies the same checks (`policy_owner`/`policy_group` + refusal of
+  world-writable directories), for both the enumeration pass and the
+  openat() pass; a missing directory stays a silent no-op.
+- **Directory policies accept `guard.mode=none` / `disabled`.**  The
+  INI handler (`OnUpdateMode`) always accepted the two spellings, but
+  `guard_mode_from_string()` — used by the `policy.d` drop-in parser —
+  did not, so a directory policy could not express "off" and was
+  rejected with a warning.  Both paths now share the same vocabulary
+  (the handler delegates to the shared parser; failure behaviour is
+  unchanged: invalid values fail closed to `block_all`).
+- **Tokenizer reports over-long rule lines properly.**  The
+  `nt > GUARD_MAX_RULE_TOKENS` branch in `guard_load_file()` was
+  unreachable (the tokenizer caps its return value) and its "excess
+  conditions rejected" warning could never fire.  The tokenizer now
+  returns `-3` for a line with more than `GUARD_MAX_RULE_TOKENS` tokens
+  and the loader emits an accurate "rule ignored" diagnostic instead.
+- **Remaining cross-thread statics follow the atomic discipline.**
+  `guard_include_rules_present` (written on rule reload under the rule
+  mutex, read unlocked by the include/require visibility hook) is now an
+  `atomic_int` like `guard_need_headers`/`guard_need_bt_file` beside it,
+  and the syslog channel's one-shot `openlog()` flag uses
+  `atomic_exchange()` so concurrent first BLOCK events under ZTS no
+  longer race on a plain `zend_bool`.
+- **Per-function rule hash no longer disabled by one wildcard rule.**  A
+  single `* <pattern>` line in `rules.conf` used to make
+  `guard_build_hash()` abandon the index and fall the whole ruleset back
+  to linear scanning.  Wildcard-function rules are now collected into a
+  small side list that `guard_scan_rules()` walks after the hash lookup
+  (fail-safe order preserved: a blocking rule still wins over
+  `action=log`, and a blocking named rule short-circuits the wildcard
+  pass).  Also: `guard_check_block()` checks `guard.mode=none` before
+  the string pre-set that allocated on every call, and
+  `guard_resolve_owner()`/`guard_resolve_group()` memoize their
+  `getpwnam()`/`getgrnam()` result per spec string so a rules reload
+  resolves the owner/group twice instead of four times.
 - **The WeCom notifier now reports the php-guard version everywhere it
   speaks** — in every notice header, `--check`, `--test` and the daemon's
   startup line.  The version is templated from `guard.c`'s

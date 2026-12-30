@@ -56,16 +56,16 @@ foreach (explode("\n", (string)$log) as $l) {
 }
 check('BLOCK line captures GET vars (cmd=, file=)',
       strpos($line, 'GET[cmd=shell_exec, file=/etc/passwd]') !== false);
-check('secret POST keys are redacted',
-      strpos($line, 'password=***') !== false &&
-      strpos($line, 'auth_token=***') !== false);
+check('secret POST keys are redacted to an ERE shape',
+      strpos($line, 'password=[a-z0-9]{7}') !== false &&
+      strpos($line, 'auth_token=[a-z0-9]{9}') !== false);
 check('secret values do not reach the log',
       strpos($line, 'hunter2') === false &&
       strpos($line, 'abcdef123') === false);
-check('COOKIE captured',
-      strpos($line, 'COOKIE[session=sess-xyz]') !== false);
+check('COOKIE session key redacted to its shape',
+      strpos($line, 'COOKIE[session=[a-z-]{8}]') !== false);
 check('referer captured as the trailing field',
-      strpos($line, "\tGET[cmd=shell_exec, file=/etc/passwd] POST[password=***, auth_token=***] COOKIE[session=sess-xyz]\thttp://attacker.example/entry.html") !== false);
+      strpos($line, "\tGET[cmd=shell_exec, file=/etc/passwd] POST[password=[a-z0-9]{7}, auth_token=[a-z0-9]{9}] COOKIE[session=[a-z-]{8}]\thttp://attacker.example/entry.html") !== false);
 
 /* LOG-mode / ALLOW lines must not carry the vars field: flip to a
  * non-blocked call under the same INI. */

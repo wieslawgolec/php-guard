@@ -394,7 +394,18 @@ _SECRET_RE = re.compile(
 )
 
 def redact_secrets(s: str) -> str:
-    return _SECRET_RE.sub(r"\1***", s)
+    # Values that already carry an ERE shape descriptor from the
+    # extension ([0-9a-f]{32}, [A-Za-z0-9_-]+.iri..., (redacted:empty))
+    # are left as-is: re-masking them to *** would destroy the
+    # rule-authoring hint.  Shapes start with [ or ( — a raw secret
+    # value effectively never does.
+    def _keep_shape(m: "re.Match[str]") -> str:
+        val = m.group(2)
+        if val.startswith("[") or val.startswith("("):
+            return m.group(0)
+        return m.group(1) + "***"
+
+    return _SECRET_RE.sub(_keep_shape, s)
 
 def safe_uri(uri: str) -> str:
     if not EXFIL_GUARD:

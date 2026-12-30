@@ -1,6 +1,6 @@
 # php-guard — Moduł ochronny PHP
 
-**Wersja 0.0.3-alpha**
+**Wersja 0.0.4-alpha**
 **Autor:** Wieslaw Golec (wieslawgolec@crazysales.com.au)  
 **Repozytorium:** https://github.com/wieslawgolec/php-guard  
 **Repozytorium APT:** https://github.com/wieslawgolec/php-guard-apt  
@@ -34,6 +34,7 @@ php-guard przechwytuje następujące funkcje wewnętrzne:
 - `proc_open`, `popen`, `pcntl_exec`
 - `putenv`, `dl`, `assert`
 - `mail`, `mb_send_mail` (wstrzyknięcie argumentów sendmail przez 5. parametr; `mb_send_mail` jest hookowane leniwie przy pierwszym żądaniu, gdy mbstring ładuje się po guardzie)
+- `imap_open` (tylko gdy załadowane jest rozszerzenie `imap`; argument mailbox trafia do c-client, które może przekazać go do `rsh`/`ssh` — CVE-2018-19518. Hook jest instalowany przy starcie, gdy `imap` jest już załadowane, a w przeciwnym razie ponawiany przy każdym żądaniu, jak `mb_send_mail`)
 - `eval()` (poprzez hook `zend_compile_string`)
 
 Każde wywołanie jest logowane. W zależności od trybu (i ewentualnej polityki katalogu) moduł może:
@@ -53,11 +54,11 @@ Nazwa modułu to `guard`. Plik `.so` jest instalowany jako `guard.so`. Dyrektywy
 | 8.0 – 8.1         | `(zend_string *, const char *)`                          | Pełne wsparcie                             |
 | 8.2 – 8.7 (master)| `(zend_string *, const char *, zend_compile_position)`   | Identyczna sygnatura; bez zmian w kodzie   |
 
-Rozszerzenie jest regularnie testowane na PHP 8.6 (GA) oraz 8.7 z git master.
+Rozszerzenie jest regularnie testowane na PHP 8.6 (GA) oraz 8.7 z git master. Macierz CI buduje i uruchamia testy funkcjonalne na każdej wersji od 7.0 do 8.7 **zarówno** w buildzie NTS, jak i ZTS (`phpts: ts` wybiera build thread-safe z setup-php; pośrednia asercja `PHP_ZTS` po buildzie pilnuje, że każdy wiersz ZTS faktycznie uruchamia wątkowy SAPI).
 
 ## Funkcjonalności
 
-- Hookowanie wymienionych niebezpiecznych funkcji i `eval()`, w tym `mail()`/`mb_send_mail()` (ich 5. parametr to wektor wstrzyknięcia argumentów sendmail i odbiorca łańcucha `putenv()`/`LD_PRELOAD`).
+- Hookowanie wymienionych niebezpiecznych funkcji i `eval()`, w tym `mail()`/`mb_send_mail()` (ich 5. parametr to wektor wstrzyknięcia argumentów sendmail i odbiorca łańcucha `putenv()`/`LD_PRELOAD`) oraz `imap_open()` (CVE-2018-19518; hookowane zawsze, gdy załadowane jest rozszerzenie `imap`).
 - Trzy główne tryby plus stan `none`/`disabled`.
 - Polityki katalogów przez `policy.d/` (pliki INI nadpisujące tryb i allow-log per prefiks ścieżki; wygrywa najdłuższe dopasowanie).
 - Rozszerzona składnia reguł/whitelisty: opcjonalne warunki `field=pattern` (`file`, `backtrace_file`, `header`, `header.<Name>`, `user_agent`), glob wildcards i wartości w cudzysłowach; warunki AND; klasyczne reguły dwutokenowe w pełni obsługiwane.
@@ -66,17 +67,22 @@ Rozszerzenie jest regularnie testowane na PHP 8.6 (GA) oraz 8.7 z git master.
 - Limit linii logu na żądanie (`guard.max_log_lines_per_request`, domyślnie 1000); po przekroczeniu limitu emitowana jest jedna linia `TRUNCATED`, dalsze wywołania nie są logowane.
 - Limit rozmiaru pliku logu (`guard.max_log_size`, domyślnie 104857600 = 100 MiB); zapisy są pomijane, emitowane jest jedno ostrzeżenie do czasu rotacji pliku.
 - Limit długości argumentów (`guard.max_arg_length`, domyślnie 65536 = 64 KiB): ogranicza string używany do dopasowania regex i logowania; w trybach blokujących przechwycony zbyt długi argument jest blokowany syntetyczną regułą `(oversize_args)` (fail closed), a logowane przechwycenia są ucinane z jawnym znacznikiem ` ...[guard:TRUNCATED]`.
-- Kontekst CLI w liniach logu (`[cli:user=…,script=…,parent=…]`) dla SAPI `cli`/`phpdbg` gdy `guard.backtrace=1`.
+- Kontekst CLI w liniach logu (`[cli:user=…,script=…,parent=…]`) dla SAPI `cli`/`phpdbg` gdy `guard.backtrace=1` lub `guard.backtrace_log=1`.
 - `guard_reload()` zablokowane za `guard.allow_runtime_reload` (domyślnie `0`).
-- Ostrzeżenia startowe gdy `ffi.enable=true`, gdy załadowane są `imap` / `mailparse` (niepokryte powierzchnie ataku — patrz Znane ograniczenia), oraz o powierzchni wstrzyknięcia argumentów sendmail przez 5. parametr `mail()`.
+- Ostrzeżenia startowe gdy `ffi.enable=true` (`FFI::cdef()` omija hooki), gdy załadowane jest rozszerzenie `imap` (`imap_open()` jest hookowane, ale jego argument mailbox to znany wektor RCE — ostrzeżenie prosi o pokrycie go regułami lub polityką katalogu) i gdy załadowany jest `mailparse` (część powierzchni `sendmail`/`LD_PRELOAD`); oraz informacja, że `block_pattern` to best-effort denylista, i ostrzeżenie, gdy `block_pattern` działa z `empty_rules_action=allow` bez użytecznych reguł (każde hookowane wywołanie byłoby dozwolone).
 - `guard.empty_rules_action` (`allow` / `block` / `log`) kontroluje zachowanie przy braku użytecznych reguł (**domyślnie `block`** — fail-closed).
 - Opcjonalny osobny plik logów ALLOW.
 - Automatyczne przeładowanie reguł przy zmianie mtime pliku (sprawdzane w RINIT).
-- Hardened loading plików reguł, whitelisty i polityk: `O_NOFOLLOW`, właściciel/grupa sprawdzane względem `guard.policy_owner` / `guard.policy_group`, odmowa world-writable i nieregularnych plików, limit 4 MiB.
-- Szybka ścieżka dla małych zbiorów reguł; indeks haszowy od 200 reguł.
-- Bezpieczny dostęp do reguł w buildach ZTS (chroniony muteksem).
+- Hardened loading plików reguł, whitelisty i polityk: `O_NOFOLLOW`, właściciel/grupa sprawdzane względem `guard.policy_owner` / `guard.policy_group`, odmowa world-writable i nieregularnych plików, limit 4 MiB. Sam **katalog** `guard.policy_dir` dostaje te same kontrole właściciela/grupy i world-writable (na współdzielonym hoście katalog polityk zapisywalny przez wszystkich pozwalałby na podmianę plików podczas ich ładowania); brakujący katalog to cicha operacja no-op.
+- Polityki katalogów rozumieją to samo słownictwo `guard.mode` co `php.ini` — `log`, `block_all`, `block_pattern`, `none` / `disabled`.
+- Szybka ścieżka dla małych zbiorów reguł; indeks haszowy od 200 reguł. Pojedyncza reguła `*` (dowolna funkcja) nie wyłącza już indeksu: reguły z wildcardem trzymane są w małej liście pobocznej, przeszukiwanej po lookupie haszowym.
+- Bezpieczny dostęp do reguł w buildach ZTS (chroniony muteksem; flagi współdzielone między wątkami to atomiki C11).
 - Dodatkowy muteks procesowy do serializacji zapisów logów.
-- Ulepszone escapowanie (`\n`, `\r`, `\t`, `\\`, `|`, `\0`, `<`, `>`, `?`).
+- Escapowanie pól logu (`\n`, `\r`, `\t`, `\\`, `|`, `\0`, `<`, `>`, `?`, a także każdy inny znak kontrolny C0 i DEL jako `\xNN`), dzięki czemu spreparowany argument nie może ani sfałszować linii logu, ani wstrzyknąć sekwencji terminalowych do `tail -f`/`less`/`journalctl`.
+- `guard.log_request_vars=1`: linie BLOCK przechwytują `$_GET`/`$_POST`/`$_COOKIE`; klucze wyglądające na sekrety są redagowane **zanim** wartość trafi do logu — jako kształt POSIX ERE wartości (`password=[a-z0-9]{7}`), który można wkleić prosto do reguły whitelisty.
+- `guard.redact_putenv` (domyślnie włączone): argumenty `putenv()`, których nazwa zmiennej wygląda na sekret, są logowane z wartością zastąpioną tym samym kształtem ERE (`SECRET=[A-Za-z0-9]{6}`); dopasowanie reguł zawsze widzi surowy argument.
+- `guard.backtrace_log=1` (lista ramek na każdej logowanej linii), hooki widoczności log-only dla `include`/`require` (`guard.include_hook=1`) i `error_log()` (`guard.error_log_hook=1`), znaczniki czasu ISO-8601 UTC z milisekundami oraz `request_id` unikalny między hostami i bootami.
+- `guard.log_channel=file|syslog|both`: zdarzenia BLOCK mogą dodatkowo (lub wyłącznie) trafiać do sysloga; gdy żaden demon syslog nie nasłuchuje na `/dev/log`, emitowane jest jednorazowe ostrzeżenie, tak że źle skonfigurowany kanał nie może po cichu gubić zdarzeń.
 - Ostrzeżenie przy nieudanej kompilacji regexu (reguła jest ignorowana).
 - Opcjonalny notifier WeCom z deduplikacją, batchowaniem, obsługą rate-limitu, etykietą źródła (`src: …`), redakcją sekretów (exfil guard) i allowlistą hostów webhooków.
 - Domyślna ścieżka reguł: `/etc/php-guard/<PHP_MAJOR.MINOR>/rules.conf`
@@ -135,8 +141,11 @@ sudo chmod 0755 /etc/php-guard/8.6/policy.d
 - Domyślny `whitelist.conf` w `/etc/php-guard/<wersja>/whitelist.conf` (bez aktywnych wpisów — fail-closed)
 - Snippet logrotate w `/etc/logrotate.d/php<wersja>-guard` (codziennie, zachowaj 14, kompresja; odkomentuj hook `postrotate`, jeśli używasz PHP-FPM)
 - Filtr fail2ban w `/etc/fail2ban/filter.d/php<wersja>-guard.conf` (per wersja, jak snippet logrotate; pozwala banować hosty generujące zdarzenia BLOCK — patrz „Kanał syslog i fail2ban")
+- Materiały notifiera WeCom pod `/usr/share/php-guard/<wersja>/` (`guard-notifier.py`, templatowany `notifier.env.example`, jednostka `php<wersja>-guard-notifier.service` oraz `install-notifier.sh`) — dopóki nie uruchomisz instalatora, nic związanego z notifierem nie trafia do `/etc` i żadna usługa nie jest włączana; patrz [Instalacja jako usługa systemd](#instalacja-jako-usługa-systemd-paczki-ubuntu)
 - postinst włącza moduł dla wszystkich SAPI przez `phpenmod`
 - prerm wyłącza go przez `phpdismod`
+
+Każdy plik, który paczka dostarcza pod `/etc` (`guard.ini`, `rules.conf`, `whitelist.conf`, snippet logrotate i filtr fail2ban), jest zarejestrowany jako **conffile** dpkg, więc aktualizacja paczki nigdy po cichu nie zastępuje edytowanej konfiguracji: niezmienione pliki są aktualizowane w miejscu, zmienione dostają standardowy prompt dpkg (domyślnie zachowaj swoją wersję), a aktualizacje nieinteraktywne zachowują Twój plik i zapisują nowy domyślny jako `<file>.dpkg-dist`. Szczegóły w [przewodniku APT](APT-INSTALL.md#configuration-files-survive-upgrades).
 
 Domyślny tryb `log` jest bezpieczny. Dla produkcji z `block_pattern` domyślne `guard.empty_rules_action=block` jest już fail-closed. Zobacz [Uwagi dotyczące bezpieczeństwa](#uwagi-dotyczące-bezpieczeństwa).
 
@@ -150,6 +159,27 @@ sudo make install
 ```
 
 Lub użyj `build.sh`. Zainstaluj `guard.so` i włącz przez `phpenmod`.
+
+`./configure` weryfikuje wymagania platformy przed rozpoczęciem buildu:
+
+- `pthread.h` i działające `pthread_mutex_lock` są **wymagane** (blokada zapisu logu działa w każdym buildzie, nie tylko pod ZTS); `-lpthread` jest dodawany tylko wtedy, gdy samo libc nie dostarcza symbolu (glibc ≥ 2.34 dostarcza).
+- `sys/random.h` / `sys/syscall.h` są sondowane: gdy ścieżka `getrandom(2)` nie da się skompilować, configure ostrzega, że `request_id` będzie używać `/dev/urandom`, zamiast zawieść później.
+
+#### Układ źródeł
+
+| Plik | Zawartość |
+|------|-----------|
+| `guard.c` | wpis modułu, tabela INI, hooki funkcji, `guard_check_block()`, `request_id` |
+| `guard_log.c` | escapowanie pól, writer logu plikowego i syslog, przechwytywanie zmiennych żądania i redakcja sekretów |
+| `guard_policy.c` | utwardzone otwieranie plików, polityki katalogów, parsowanie INI plików polityk |
+| `guard_rules.c` | gramatyka reguł, ładowanie, indeksowanie i dopasowanie |
+| `guard_internal.h` (+ po jednym nagłówku na moduł) | wspólne typy, globalne i prototypy |
+
+`config.m4`, `build.sh` i `tools/package.sh` budują i dostarczają wszystkie cztery źródła.
+
+#### Przepływ pracy dewelopera
+
+Uruchom `make hooks` raz na klon: ustawia `git config core.hooksPath` na `.githooks`, więc każdy commit uruchamia `.githooks/pre-commit`, który formatuje **zmienione linie** stage'owanych plików `.c`/`.h` za pomocą `clang-format` (styl w `.clang-format`) i ponownie je stage'uje. Nietknięty kod nigdy nie jest formatowany, hook czyta wyłącznie treść ze stage'a, a brakujący `clang-format` daje ostrzeżenie zamiast nieudanego commita (ustaw `GUARD_STRICT_FORMAT=1`, aby commit się nie powiódł).
 
 ## Konfiguracja
 
@@ -176,6 +206,7 @@ guard.max_arg_length=65536
 guard.include_hook=0
 guard.error_log_hook=0
 guard.log_request_vars=0
+guard.redact_putenv=1
 guard.log_channel=file
 ```
 
@@ -199,6 +230,7 @@ Domyślne wartości:
 - `guard.include_hook` → `0` (wyłączone; `1` włącza log-only widoczność include/require)
 - `guard.error_log_hook` → `0` (wyłączone; `1` włącza log-only widoczność error_log())
 - `guard.log_request_vars` → `0` (wyłączone; `1` przechwytuje `$_GET`/`$_POST`/`$_COOKIE` na liniach BLOCK)
+- `guard.redact_putenv` → `1` (włączone; `1` zastępuje w logu wartość argumentów `putenv()` o wyglądającej na sekret nazwie jej kształtem ERE, `0` loguje wartości verbatim — dopasowanie zawsze widzi surowy argument)
 - `guard.log_channel` → `file` (`file` / `syslog` / `both`)
 
 `guard.empty_rules_action` kontroluje, co się dzieje w trybie `block_pattern`, gdy nie załadowano użytecznych reguł (**domyślnie `block`** — fail-closed):
@@ -221,6 +253,20 @@ Domyślne wartości:
 - w trybach blokujących wywołanie jest blokowane syntetyczną regułą `(oversize_args)` — przechwycenia poza limitem nie da się wiarygodnie ewaluować, więc fail closed;
 - w trybie `log` nic nie jest blokowane; logowane jest tylko ucięte przechwycenie.
 
+`guard.log_request_vars` / `guard.redact_putenv` — redakcja sekretów. Żadne z tych ustawień nie wpływa na **dopasowanie**: reguły i whitelista zawsze ewaluują surowe argumenty. Redakcja jest stosowana wyłącznie do kopii zapisywanej do logu i zastępuje wartość sekretu fragmentem POSIX ERE opisującym kształt wartości, więc regułę whitelisty można napisać prosto z linii BLOCK zamiast zgadywać wartość:
+
+| Zaobserwowana wartość | Zalogowana jako |
+|------------------------|-----------------|
+| `hunter2` (małe litery i cyfry) | `[a-z0-9]{7}` |
+| `d41d8cd98f00b204e9800998ecf8427e` (hex małymi literami — alfanumeryczny, więc użyta jest klasa ogólna) | `[a-z0-9]{32}` |
+| `3F2A9c7d41b8e6052d7a9ccb1f3e8a04` (hex mieszany) | `[A-Za-z0-9]{32}` |
+| `aBc-123_xyz` (token w stylu base64url) | `[A-Za-z0-9_-]{11}` |
+| JWT (trzy segmenty rozdzielone kropką) | `[A-Za-z0-9_-]+.[A-Za-z0-9_-]+.[A-Za-z0-9_-]+` |
+| `P@ssw0rd!` (printowalne znaki specjalne, do 8 różnych) | `[A-Za-z0-9@!]{8}` |
+| pusta wartość | `(redacted:empty)` |
+
+Przechwycenia dłuższe niż 4096 bajtów używają otwartego przedziału (`{4096,}`), ponieważ wartość mogła zostać ucięta przez `guard.max_arg_length`. Wartości z białymi znakami lub znakami nieprintowalnymi dostają `[^[:space:]]{N}` / `.{N}`. Klucz jest traktowany jako sekret, gdy jego nazwa po sprowadzeniu do małych liter zawiera jedno z `password`, `passwd`, `pwd`, `pass`, `secret`, `token`, `apikey`, `api_key`, `auth`, `authorization`, `credential`, `private`, `session`, `sessid`, `csrf`, `key`, `jwt`, `preload` (dopasowanie podłańcuchowe celowo — `monkey` też jest redagowane) lub ma 256 znaków lub więcej. Przy `guard.redact_putenv=1` ten sam test jest stosowany do **nazwy** zmiennej w argumencie `putenv("NAME=VALUE")`: `putenv("SECRET=abc123")` jest logowane jako `SECRET=[A-Za-z0-9]{6}`, a reguły nadal widzą `SECRET=abc123`. Ustaw `guard.redact_putenv=0`, aby logować wartości `putenv()` verbatim.
+
 ## Polityki katalogów
 
 W `guard.policy_dir` (domyślnie `/etc/php-guard/<wersja>/policy.d`). Format INI:
@@ -233,8 +279,10 @@ guard.allow_log_file=/var/log/php-guard-uploads.log
 
 - Wygrywa najdłuższy prefiks ścieżki.
 - Ładowane tylko przy MINIT (zmiany wymagają przeładowania FPM).
-- Sprawdzane uprawnienia właściciela/grupy (`policy_owner`/`policy_group`).
-- Katalog polityk nie może leżeć wewnątrz `DOCUMENT_ROOT`.
+- Pliki polityk są otwierane z `O_CLOEXEC` i `O_NOFOLLOW` (ładowanie zostaje odmówione, gdy platforma nie udostępnia `O_NOFOLLOW`).
+- Właściciel/grupa sprawdzane względem `guard.policy_owner` / `guard.policy_group` (domyślnie `root:root`) — dla plików polityk **oraz dla samego katalogu** `guard.policy_dir`, który jest również odrzucany, gdy jest world-writable (inaczej na współdzielonym hoście pliki mogłyby być podmienione między wylistowaniem katalogu a otwarciem). Nierozpoznany właściciel/grupa albo katalog polityk wewnątrz `DOCUMENT_ROOT` przerywają ładowanie polityk; brakujący katalog to cicha operacja no-op (nie ładuje się żadna polityka).
+- `guard.mode` przyjmuje to samo słownictwo co ustawienie INI: `log`, `block_all`, `block_pattern` oraz `none` / `disabled`, więc polityka może wyłączyć guard dla jednej ścieżki — traktuj `policy.d` jako część trusted computing base. Nieprawidłowy `guard.mode` w pliku polityki emituje ostrzeżenie i cały plik jest ignorowany (ścieżka zachowuje tryb bazowy); nieprawidłowy `guard.mode` w `php.ini` działa fail-closed do `block_all`.
+- `path` musi być bezwzględnym prefiksem (bez końcowego ukośnika po kanonikalizacji).
 
 Zalecany sposób stosowania `block_all` na niezaufanych katalogach.
 
@@ -272,7 +320,7 @@ Gramatyka:
 funkcja  wzorzec_argumentów  [field=pattern ...] [action=log|block]
 ```
 
-- Pierwszy token: nazwa funkcji lub `*` (glob).
+- Pierwszy token: nazwa funkcji lub `*` (dowolna hookowana funkcja). Reguły z wildcardem trzymane są w małej liście pobocznej, przeszukiwanej po lookupie haszowym per funkcja, więc pojedyncza reguła `*` nie przełącza już całego zestawu reguł z powrotem na skan liniowy; kolejność fail-safe jest zachowana (reguła blokująca nadal wygrywa z pasującą regułą `action=log`).
 - Drugi token: wzorzec argumentów (POSIX ERE) lub `*` aby pominąć sprawdzenie argumentów.
 - Pozostałe tokeny: opcjonalne warunki i co najwyżej jeden token `action=`.
 - `action=log` oznacza regułę jako log-only: dopasowanie zapisuje tekst reguły w logu guard i **zezwała** na wywołanie — ścieżka wdrożenia etapowego z `log` do `block_pattern` (promuj regułę po regule). `action=block` jest domyślne. Pasująca reguła `action=log` nigdy nie zacienia reguły blokującej: gdy jakakolwiek reguła blokująca pasuje do tego samego wywołania, jest ono blokowane niezależnie od kolejności reguł w pliku (fail-safe). Zniekształcona wartość `action` odrzuca całą linię.
@@ -299,7 +347,11 @@ system *    backtrace_file=*/eval/*.php
 exec  (.*)  header.User-Agent=*curl*  header.X-Requested-With=XMLHttpRequest
 exec  *     header=*internal-proxy*
 exec  "(.*)(&& |\|\| |;)(.*)"  header.User-Agent="*Mozilla*Windows*"
+imap_open  \{.*rsh=
+imap_open  \{
 ```
+
+Dwie ostatnie linie pokrywają `imap_open()` (skuteczne tylko przy załadowanym rozszerzeniu `imap`): argument mailbox jest stringifikowany jako pierwszy, więc `imap_open  \{.*rsh=` blokuje mailbox, który każe c-client uruchomić `rsh`/`ssh` (wektor CVE-2018-19518), a `imap_open  \{` blokuje każdy mailbox. Te same linie w `whitelist.conf` dopuszczają pasujące mailboxy w katalogach `block_all`.
 
 Semantyka dopasowania (dla reguł i whitelisty):
 
@@ -353,7 +405,7 @@ Cały stringified string argumentów (surowy i znormalizowany) jest ograniczony 
 ## Format logu
 
 ```
-[2026-12-24T15:00:00.123Z] | 12345 | 12345-1703250000123456 | 192.168.1.100 | example.com | /index.php | GET | Mozilla/5.0 | exec | ls \| grep foo | /var/www/app.php:42 | BLOCK\t(.*) (;|\||&&|\$\(|`)(.*)\t@index.php:12 >> handle@/var/www/app.php:38 >> exec@/var/www/app.php:42\tGET[cmd=shell_exec] POST[password=***]
+[2026-12-24T15:00:00.123Z] | 12345 | 12345-1703250000123456 | 192.168.1.100 | example.com | /index.php | GET | Mozilla/5.0 | exec | ls \| grep foo | /var/www/app.php:42 | BLOCK\t(.*) (;|\||&&|\$\(|`)(.*)\t@index.php:12 >> handle@/var/www/app.php:38 >> exec@/var/www/app.php:42\tGET[cmd=shell_exec] POST[password=[a-z0-9]{7}]
 ```
 
 12 pól rozdzielonych `|`; ostatnie pole zawiera wartości rozdzielone tabulatorem: `action`, `rule`, `backtrace`, potem (tylko na liniach BLOCK z `guard.log_request_vars=1`) przechwycenie zmiennych żądania, a na końcu referer (`HTTP_REFERER`, `-`/puste gdy brak). Pola końcowe (po tabulatorze) są dodawane, nigdy wstawiane, więc liczba pól `|` — i każdy parser napisany względem niej — pozostaje bez zmian; starsze linie logu mają po prostu mniej pól końcowych.
@@ -368,10 +420,11 @@ Z `guard.log_request_vars=1` linie BLOCK niosą końcowe pole z ograniczonym ren
 
 - Format: `GET[k=v, ...] POST[...] COOKIE[...]`; do 16 par na grupę.
 - Całe pole jest ograniczone przez `guard.max_arg_length` i przy ucięciu niesie znacznik ` ...[guard:TRUNCATED]`.
-- Klucze wyglądające na sekrety (`password`, `passwd`, `pwd`, `pass`, `secret`, `token`, `apikey`/`api_key`, `auth`, `authorization`, `credential`, `private`, plus klucze zbyt długie do inspekcji) mają wartości zredagowane do `***` zanim wartość kiedykolwiek trafi do logu.
-- Wartości są escapowane jak każde inne pole; wartości nieskalane renderują się jako `<value>`.
+- Klucze wyglądające na sekrety (`password`, `passwd`, `pwd`, `pass`, `secret`, `token`, `apikey`/`api_key`, `auth`, `authorization`, `credential`, `private`, `session`, `sessid`, `csrf`, `key`, `jwt`, `preload`, plus klucze zbyt długie do inspekcji) nigdy nie trafiają do logu jako jawny tekst: ich wartości są zastępowane **kształtem POSIX ERE** wartości (`POST[password=[a-z0-9]{7}]`, `token=[A-Za-z0-9]{32}`, trzysegmentowy kształt dla JWT — patrz tabela w [Konfiguracja](#konfiguracja)), więc regułę whitelisty można wkleić prosto z linii BLOCK. Kształt nigdy nie zawiera backslashy, spacji ani przecinków, więc nie może zepsuć formatu pola rozdzielanego `, `.
+- Wartości są escapowane jak każde inne pole; wartości nieskalare renderują się jako `<value>`. Wartość zawierająca osadzony bajt NUL jest logowana w całości do limitu (escaper dostaje dokładną długość, więc nic za NUL-em nie jest tracone).
+- Wywołania `putenv()` są redagowane tak samo: gdy nazwa zmiennej wygląda na sekret, zalogowany argument to `NAME=<kształt ERE>` (`SECRET=[A-Za-z0-9]{6}`), a dopasowanie reguł nadal widzi surową wartość. Steruje tym `guard.redact_putenv` (domyślnie `1`).
 
-Escapowane: `\n`, `\r`, `\t`, `\\`, `|`, `\0`, `<`, `>`, `?`.
+Escapowane przed zapisem do logu: `\n`, `\r`, `\t`, `\\`, `|`, `\0`, `<`, `>`, `?`; każdy inny znak kontrolny C0 oraz DEL zapisywany jest jako `\xNN` (ESC staje się `\x1b`).
 
 Wartości specjalne w ostatnim polu:
 
@@ -381,7 +434,7 @@ Wartości specjalne w ostatnim polu:
 
 ### Kontekst CLI
 
-Gdy `guard.backtrace=1` i SAPI to `cli` lub `phpdbg`, pole backtrace **każdego** wpisu (w tym LOG/ALLOW, które normalnie nie mają listy ramek) jest opatrzone:
+Gdy `guard.backtrace=1` lub `guard.backtrace_log=1` i SAPI to `cli` lub `phpdbg`, pole backtrace **każdego** wpisu (w tym LOG/ALLOW, które normalnie nie mają listy ramek) jest opatrzone:
 
 ```
 [cli:user=root(sudo:alice),script=/var/www/cron/job.php,parent=cron]
@@ -414,6 +467,8 @@ Sam fail2ban nie jest zależnością paczki: filtr staje się aktywny dopiero, g
 
 Filtr dopasowuje linie `| BLOCK |` z IP klienta w polu `REMOTE_ADDR` (`<HOST>`). Escapowanie pól guard (literalny `|` wewnątrz pola staje się `\|`) gwarantuje, że nieescapowany separator ` | BLOCK\t` może pochodzić tylko od zapisującego log — spreparowany argument nie może sfałszować linii BLOCK. Uruchomienia CLI logują `-` w tym polu i nigdy nie pasują.
 
+**Brak cichej utraty zdarzeń.** `openlog()` i `syslog()` nigdy nie zgłaszają błędów, więc brak demona syslog po cichu odrzucałby każde zdarzenie BLOCK w trybie `syslog`/`both`. Dlatego pierwszy zapis do sysloga sonduje raz `/dev/log` i, gdy nic nie nasłuchuje, emituje jednorazowe `E_WARNING` („no syslog daemon is listening on /dev/log; syslog events will be dropped") do logu błędów PHP. Ostrzeżenie jest jednorazowe: demon uruchomiony później nadal otrzymuje zdarzenia (glibc ponawia połączenie).
+
 ## Notifier WeCom
 
 Zobacz `guard-notifier.py` i `notifier.env.example`. Notifier to osobny proces, który śledzi (tail) log guard i przekazuje zdarzenia do webhooków WeCom — nie łącz go ze ścieżką żądania PHP.
@@ -436,7 +491,7 @@ Konfiguracja (zmienne środowiskowe, patrz `notifier.env.example`):
 | `MAX_CONTENT` | `3800` | Maks. rozmiar wiadomości (bajty) |
 | `NOTIFIER_SOURCE_LABEL` | puste | Zahardkodowana etykieta źródła `src: …`; pusta — rozwiązywana automatycznie (hostname → FQDN → `HTTP_HOST` → `REMOTE_ADDR`) |
 | `NOTIFIER_LANG` | `en` | Język komunikatów notifiera (własne komunikaty `--check`/`--test`, komunikaty błędów) oraz statycznych etykiet w powiadomieniach WeCom: `en` (domyślny), `zh` (中文), `pl` (polski). Nadpisywany flagą `--lang`. Dane zdarzeń (nazwy funkcji, URL-e, reguły, akcje) nigdy nie są tłumaczone |
-| `NOTIFIER_EXFIL_GUARD` | `1` | Exfil guard włączony: redaguj wartości wyglądające na sekrety (`password=`, `token=`, `api_key=` itd. → `***`) i usuwaj query string URI |
+| `NOTIFIER_EXFIL_GUARD` | `1` | Exfil guard włączony: redaguj wartości wyglądające na sekrety (`password=`, `token=`, `api_key=` itd. → `***`) i usuwaj query string URI. Wartości, które rozszerzenie już zredagowało do kształtu ERE (`password=[a-z0-9]{7}`), są przekazywane bez zmian — ponowne zamaskowanie zniszczyłoby podpowiedź do pisania reguł |
 | `NOTIFIER_INCLUDE_ARGS` | `0` | Dołącz `args:` do powiadomień (domyślnie pomijane przy włączonym exfil guard) |
 | `NOTIFIER_INCLUDE_BACKTRACE` | `0` | Dołącz `bt:` do powiadomień |
 | `NOTIFIER_INCLUDE_URI_QUERY` | `0` | Dołącz (zredagowany) query string URI |
@@ -659,7 +714,7 @@ Dla katalogów, gdzie aplikacja nie potrzebuje wykonania powłoki, `block_all` p
 
 ### Injectowanie logów i CRLF
 
-`guard_escape()` escapuje `\n`, `\r`, `\t`, `\\`, `|`, `\0`, `<`, `>` i `?` przed zapisem do logu. Zachowuje strukturę pól rozdzielonych `|` i zapobiega sfałszowaniu rekordu przez pole zawierające znak nowej linii. Parserzy downstream nie powinni traktować sekwencji ucieczki jak `\n` wewnątrz pola jako separator rekordu — to tekst literalny.
+`guard_escape()` escapuje `\n`, `\r`, `\t`, `\\`, `|`, `\0`, `<`, `>` i `?` przed zapisem do logu, a także każdy inny znak kontrolny C0 (0x01–0x1f) oraz DEL jako `\xNN` — w szczególności ESC (`\x1b`), który jest wektorem wstrzyknięcia terminalowego dla `tail -f`, `less` i `journalctl`. Zachowuje strukturę pól rozdzielonych `|` i zapobiega sfałszowaniu rekordu przez pole zawierające znak nowej linii. Parserzy downstream nie powinni traktować sekwencji ucieczki jak `\n` wewnątrz pola jako separator rekordu — to tekst literalny. Bajty `0x80`–`0xff` (payload nie-UTF-8) przechodzą bez zmian, więc traktuj log jako bajty, nie UTF-8.
 
 Notifier webhooka odpowiada za własne escapowanie treści jeśli przekazuje surowe linie logu. Obecny `guard-notifier.py` buduje markdown WeCom i escapuje każde wstawiane pole (backticki, gwiazdki, nawiasy kwadratowe i okrągłe), obcina i stosuje rate-limit — zweryfikuj z API WeCom, jeśli zmieniasz format wiadomości.
 
@@ -670,23 +725,24 @@ Notifier webhooka odpowiada za własne escapowanie treści jeśli przekazuje sur
 php-guard hookuje stałą listę funkcji wewnętrznych i `eval()`. Następujące znane źródła wykonania **nie** są hookowane:
 
 - `error_log()` — użyteczne w atakach typu `LD_PRELOAD` przy wywołaniu z typem wiadomości 1 (patrz „Łańcuch `putenv` / `LD_PRELOAD`" powyżej). Zbyt powszechnie używane do zwykłej diagnostyki, by trafić na listę hooków blokujących; włącz log-only widoczność przez `guard.error_log_hook=1`.
-- `imap_open()` — RCE typu CVE-2018-19518 przez spreparowane stringi skrzynki. Ostrzeżenie startowe przy załadowaniu rozszerzenia `imap`.
 - `FFI::cdef()` — użyteczne z żądania web tylko gdy `ffi.enable=true` w `php.ini`. Domyślne `preload` blokuje to. Rozszerzenie emituje ostrzeżenie startowe gdy `ffi.enable` jest `true`.
 - `ReflectionFunction` — API refleksji, nie źródło wykonania samo w sobie. Eksploatowalne tylko w połączeniu z innym prymitywem.
 - `create_function()` — tylko PHP 7.x; usunięte w PHP 8.0.
-- `include` / `require` pliku kontrolowanego przez atakującego — to odrębna ścieżka wykonania kodu, poza zakresem rozszerzenia. `eval()` jest hookowane; `include`/`require` nie.
+- `include` / `require` pliku kontrolowanego przez atakującego — to odrębna ścieżka wykonania kodu, poza zakresem hooków **blokujących**. `eval()` jest hookowane; `include`/`require` ma jedynie hook widoczności log-only `guard.include_hook=1`.
+
+`imap_open()` (CVE-2018-19518 — string skrzynki trafia do c-client, które może wywołać `rsh`/`ssh`) **jest** hookowane od 0.0.4-alpha, zawsze gdy załadowane jest rozszerzenie `imap`: reguły dopasowują zstringifikowany argument mailbox (patrz przykłady w [Format reguł i whitelisty](#format-reguł-i-whitelisty)). Ostrzeżenie startowe emitowane przy załadowanym `imap` prosi więc o pokrycie go regułami lub polityką katalogu, zamiast nazywać go niepokrytą powierzchnią.
 
 **Lista hooków nie może być kompletna.** Denylista funkcji wewnętrznych zawsze ma obejścia. Rozszerzenie nie twierdzi, że jest sandboxem ani kompletnym filtrem wykonania.
 
 ### Łańcuch `putenv` / `LD_PRELOAD`
 
-`putenv()` **jest** hookowane. `mail()`, `mb_send_mail()` i `error_log()` **nie są**. Łańcuch:
+`putenv()`, `mail()` i `mb_send_mail()` **są** hookowane (blokowalne). `error_log()` **nie jest** blokowalne — ma jedynie opt-in hook log-only `guard.error_log_hook=1`. Łańcuch:
 
 1. Atakujący wywołuje `putenv("LD_PRELOAD=/path/to/evil.so")`.
 2. Atakujący wywołuje `mail()` (lub `mb_send_mail()` lub `error_log(..., 1, ...)`).
 3. `php_mail()` uruchamia `sendmail_path`, który dziedziczy `LD_PRELOAD` i ładuje `evil.so`, uruchamiając konstruktor atakującego poza ograniczeniami PHP.
 
-`mail()` i `mb_send_mail()` są hookowane, więc oba kroki są widoczne w logu guard; w trybach blokujących łańcuch pęka na każdym z kroków (`putenv` nie jest dopasowaniem whitelisty dla atakującego, a wywołanie `mail` może być zablokowane regułą 5. parametru).
+`mail()` i `mb_send_mail()` są hookowane, więc oba kroki są widoczne w logu guard; w trybach blokujących łańcuch pęka na każdym z kroków (`putenv` nie jest dopasowaniem whitelisty dla atakującego, a wywołanie `mail` może być zablokowane regułą 5. parametru). Przy włączonym `guard.error_log_hook=1` wariant `error_log(..., 1, ...)` jest przynajmniej logowany; nigdy nie jest blokowany. Przy `guard.redact_putenv=1` (domyślnie) zalogowana linia `putenv()` pokazuje kształt ERE wartości (dla `/tmp/evil.so` jest to `[a-z/.]{12}`) zamiast ścieżki do biblioteki, więc sam payload nie trafia do logu — dopasowanie reguł pozostaje bez wpływu.
 
 Łańcuch jest eksploatowalny z web SAPI (FPM, Apache mod_php, CGI) gdy spełnione są trzy warunki: `putenv()` jest wywoływalne, istnieje binarka sendmail pod `sendmail_path`, a atakujący może zapisać `.so` w czytelnej ścieżce.
 
@@ -714,7 +770,9 @@ Backtrace ograniczony do 5 klatek i ignoruje argumenty. Służy do identyfikacji
 
 ### Unikalność `request_id`
 
-`request_id` generowane w RINIT jako `<boot16>-<rnd16>-<pid>-<nanosekundy>-<licznik>`: pierwsze 16 znaków hex `/proc/sys/kernel/random/boot_id` (unikalne per host-boot), 64 świeże losowe bity z `getrandom(2)` (z fallbackiem na `/dev/urandom`), pid, znacznik czasu w nanosekundach i licznik per proces. Segment boot gwarantuje unikalność między hostami i bootami nawet na degradowanym fallbacku pid/time/clock/rand (ten sam pid w tej samej sekundzie na dwóch hostach inaczej by kolidował); na tej ścieżce fallback traktuj `request_id` jako pomoc korelacji, nie globalnie unikalny klucz główny.
+`request_id` generowane w RINIT jako `<boot16>-<rnd16>-<pid>-<nanosekundy>-<licznik>`: pierwsze 16 znaków hex `/proc/sys/kernel/random/boot_id` (unikalne per host-boot), 64 świeże losowe bity z `getrandom(2)` (z fallbackiem na `/dev/urandom`), pid, znacznik czasu w nanosekundach i licznik per proces. Segment boot gwarantuje unikalność między hostami i bootami nawet na degradowanym fallbacku (ten sam pid w tej samej sekundzie na dwóch hostach inaczej by kolidował).
+
+Fallback jest osiągalny tylko wtedy, gdy zawodzą zarówno `getrandom(2)`, jak i `/dev/urandom` — w praktyce uszkodzony host. W takim przypadku losowy segment miesza czas, pid, adres na stosie (losowany przez ASLR) i `rand()` zamiast poprzedniego `time() ^ rand()` (gdzie `rand()` jest na glibc inicjowany stałą i trywialnie odgadnięty), a rozszerzenie emituje jednorazowe `E_WARNING` („request_id entropy degraded … falling back to weak sources"), aby uszkodzony proces był widoczny. Fallback nadal nie jest kryptograficzny: na tej ścieżce traktuj `request_id` jako pomoc korelacji, nie globalnie unikalny klucz główny, i nigdy jako token bezpieczeństwa.
 
 ### Hooki widoczności log-only (include/require, error_log)
 
@@ -729,26 +787,27 @@ Sam skrypt główny jest kompilowany przez ten sam hook: z `guard.include_hook=1
 
 ## Wydajność nowych limitów
 
-`guard.max_log_lines_per_request` i `guard.max_log_size` dodają porównanie integer per zapis logu i jedno `fstat()` per wywołanie `guard_open_log()`. `fstat()` przy każdym zapisie jest pomijalne na lokalnych systemach plików, ale dodaje syscall per hookowane wywołanie. W trybie `log` o wysokim tempie, rozważ ustawienie `max_log_lines_per_request` nisko (np. 50) by zredukować całkowite tempo zapisów. `guard.max_arg_length` ogranicza pracę przechwycenia w najgorszym przypadku per wywołanie (stringify + escape + regex), co przy floodzie jest ważniejszym limitem.
+`guard.max_log_lines_per_request` i `guard.max_log_size` dodają porównanie integer per zapis logu oraz — gdy `guard.max_log_size` jest włączone — jedno `fstat()` per zapis do sprawdzenia rozmiaru; sam strumień logu jest otwierany raz na ścieżkę i utrzymywany otwarty (patrz [Wydajność](#wydajność)), więc nie ma open/close per linia. `fstat()` jest pomijalne na lokalnych systemach plików. W trybie `log` o wysokim tempie rozważ ustawienie `max_log_lines_per_request` nisko (np. 50), by zredukować całkowite tempo zapisów. `guard.max_arg_length` ogranicza pracę przechwycenia w najgorszym przypadku per wywołanie (stringify + escape + regex), co przy floodzie jest ważniejszym limitem. Redakcja sekretów (`guard.log_request_vars`, `guard.redact_putenv`) działa tylko na kopii logowanej i tylko dla kluczy wyglądających na sekrety, więc nie dodaje kosztu do dopasowania reguł.
 
 ## Notatki projektowe
 
 - Whitelist ma pierwszeństwo przed blacklistą.
-- Tabela haszowa budowana od 200 reguł.
-- `request_id` generowane w RINIT jako `<boot16>-<rnd16>-<pid>-<ns>-<licznik>` (prefiks boot_id + 64 losowe bity przez `getrandom(2)`/`/dev/urandom`) i zwalniane w RSHUTDOWN.
+- Tabela haszowa budowana od 200 reguł; reguły `*` (dowolna funkcja) trzymane są na liście pobocznej przeszukiwanej po lookupie haszowym, zamiast wyłączać indeks.
+- `request_id` generowane w RINIT jako `<boot16>-<rnd16>-<pid>-<ns>-<licznik>` (prefiks boot_id + 64 losowe bity przez `getrandom(2)`/`/dev/urandom`; słaby fallback miesza pid, adres na stosie i `rand()` oraz raz ostrzega) i zwalniane w RSHUTDOWN.
 - Nagłówki HTTP są cache'owane per żądanie: cache budowany jest leniwie przy pierwszej ewaluacji warunku `header`/`user_agent` żądania i zwalniany w RSHUTDOWN; żądania, których reguły nie potrzebują nagłówków, nigdy go nie budują.
-- Znaki specjalne escapowane przed logowaniem.
+- Znaki specjalne w argumentach i regułach escapowane przed logowaniem (każdy znak kontrolny C0 i DEL jako `\xNN`).
 - Wywołania funkcji procesowych są dopasowywane dwukrotnie (surowy i shell-normalizowany string argumentów) tylko w trybie `block_pattern`; w `log`/`block_all` znormalizowana kopia nie jest używana i przebieg jest pomijany. Oba przebiegi są ograniczone przez `guard.max_arg_length`.
-- Muteks ZTS chroni tabelę reguł.
+- Redakcja sekretów nigdy nie zasila dopasowania: reguły widzą surowe zstringifikowane argumenty, kształt ERE powstaje wyłącznie dla kopii logowanej.
+- Muteks ZTS chroni wszystkie mutacje i odczyty tabeli reguł; flagi czytane bez muteksa (`guard_need_headers`, `guard_need_bt_file`, `guard_include_rules_present`, jednorazowa flaga `openlog()`) to atomiki C11.
 - Dodatkowy muteks serializuje zapisy logów.
 - Moduł rejestrowany jako `"guard"`.
-- `guard.rules_file`, `guard.whitelist_file` i `guard.policy_dir` to ścieżki **trusted computing base**. Nie mogą być zapisywalne przez użytkownika workera PHP. `PHP_INI_SYSTEM` blokuje `ini_set()`, ale nie blokuje dostępu do zapisu plików przez atakującego, który już ma wykonanie kodu. Loader sam egzekwuje `O_NOFOLLOW`, kontrole właściciela/grupy i world-writable oraz limit 4 MiB na tych plikach.
+- `guard.rules_file`, `guard.whitelist_file` i `guard.policy_dir` to ścieżki **trusted computing base**. Nie mogą być zapisywalne przez użytkownika workera PHP. `PHP_INI_SYSTEM` blokuje `ini_set()`, ale nie blokuje dostępu do zapisu plików przez atakującego, który już ma wykonanie kodu. Loader sam egzekwuje `O_NOFOLLOW`, kontrole właściciela/grupy i world-writable oraz limit 4 MiB na tych plikach — a także te same kontrole właściciela/uprawnień na samym katalogu polityk.
 - `block_all` to jedyny tryb odporny na obfuskację argumentów.
 - `guard_reload()` jest celowo wyłączone domyślnie (`allow_runtime_reload=0`), by userland nie mógł wyzwalać przeładowań.
 - Rotacja logów to odpowiedzialność operatora; rozszerzenie nie rotuje (paczka dostarcza przykład logrotate).
 
 ---
 
-Pełną implementację znajdziesz w plikach `guard.c`, `config.m4`, `build.sh`, `Makefile`, `tools/package.sh`, `packaging/` oraz `guard-notifier.py`.
+Pełną implementację znajdziesz w tabeli [Układ źródeł](#układ-źródeł) powyżej — `guard.c`, `guard_log.c`, `guard_policy.c`, `guard_rules.c` i ich nagłówki — oraz w plikach `config.m4`, `build.sh`, `Makefile`, `tools/package.sh`, `packaging/` i `guard-notifier.py`.
 
 Źródło repozytorium APT: https://github.com/wieslawgolec/php-guard-apt

@@ -14,6 +14,14 @@ jobs:
       fail-fast: false
       matrix:
         php: ['7.0', '7.1', '7.2', '7.3', '7.4', '8.0', '8.1', '8.2', '8.3', '8.4', '8.5', '8.6', '8.7']
+        zts: [false]
+        include:
+          # ZTS coverage on a representative subset: the extension guards
+          # shared rule state with a mutex and atomics, which only really
+          # runs under a threaded SAPI build.
+          - { php: '8.1', zts: true }
+          - { php: '8.3', zts: true }
+          - { php: '8.5', zts: true }
 
     steps:
       - name: Checkout
@@ -26,6 +34,7 @@ jobs:
           extensions: posix
           coverage: none
           tools: phpize
+          zts: ${{ matrix.zts }}
 
       - name: Install build dependencies
         run: |
@@ -87,6 +96,19 @@ jobs:
           ./configure --enable-guard
           make -j"$(nproc)"
           test -f modules/guard.so
+
+      - name: Verify ZTS mode matches matrix
+        run: |
+          # setup-php has historically ignored zts: true for some versions;
+          # assert the built SAPI actually matches the matrix, otherwise the
+          # ZTS rows would silently pass as NTS runs.
+          php -r 'exit(PHP_ZTS ? 0 : 1);' && actual=1 || actual=0
+          want='${{ matrix.zts && '1' || '0' }}'
+          [ "$actual" = "$want" ] || {
+            echo "::error::setup-php did not honour zts=${{ matrix.zts }} (PHP_ZTS=$actual)"
+            php -i | grep -E 'Thread Safety|Zend Extension Build' || true
+            exit 1
+          }
 
       - name: PHP tests syntax check (all versions)
         run: |

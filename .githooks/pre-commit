@@ -1,0 +1,91 @@
+#!/bin/sh
+# pre-commit — auto-format the CHANGED lines of staged C/H sources.
+#
+# For every staged .c/.h file the hook reads the staged (index) content,
+# computes the line ranges this commit touches (git diff -U0 against
+# HEAD) and runs clang-format with --lines= on exactly those ranges.
+# The repo's .clang-format is copied next to the formatted blob: clang-
+# format resolves --style=file from the file's directory, so a style
+# file must exist there for the run to use the project style (otherwise
+# clang-format silently falls back to its built-in LLVM style).
+#
+# Untouched code is never reformatted, so legacy style survives until a
+# line is actually edited; unstaged work is never pulled into the commit.
+# When the worktree file matched the staged content it is kept in sync;
+# otherwise only the index is updated.
+#
+# Enable once per clone:  make hooks        (git config core.hooksPath .githooks)
+# clang-format missing  -> warn and allow the commit; set
+#                          GUARD_STRICT_FORMAT=1 to fail instead.
+
+cd "$(git rev-parse --show-toplevel)" || exit 1
+
+if ! command -v clang-format >/dev/null 2>&1; then
+    echo "pre-commit: clang-format not found - skipping auto-format"
+    if [ "${GUARD_STRICT_FORMAT:-0}" = "1" ]; then
+        exit 1
+    fi
+    exit 0
+fi
+if [ ! -f .clang-format ]; then
+    echo "pre-commit: no .clang-format at repo root - skipping auto-format"
+    if [ "${GUARD_STRICT_FORMAT:-0}" = "1" ]; then
+        exit 1
+    fi
+    exit 0
+fi
+
+files=$(git diff --cached --name-only --diff-filter=ACMR -- '*.c' '*.h')
+[ -n "$files" ] || exit 0
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+cp .clang-format "$tmp/.clang-format"
+
+# Record, per file: staged blob before, and whether the worktree file
+# matches the staged content (safe to sync afterwards).
+for f in $files; do
+    old=$(git rev-parse ":$f" 2>/dev/null) || continue
+    wt=$(git hash-object "$f" 2>/dev/null) || wt=x
+    same=0
+    [ "$old" = "$wt" ] && same=1
+    printf '%s\t%s\t%s\n' "$f" "$old" "$same" >> "$tmp/state"
+done
+[ -s "$tmp/state" ] || exit 0
+
+changed=0
+while IFS="$(printf '\t')" read -r f old same; do
+    [ -f "$f" ] || continue
+
+    # Added/modified line ranges of THIS commit for this file: parse the
+    # "+start,count" part of each -U0 hunk header; count defaults to 1
+    # and 0 (pure deletion) contributes no range.
+    ranges=$(git diff --cached -U0 -- "$f" \
+        | sed -n -E 's/^@@ -[0-9]+(,[0-9]+)? \+([0-9]+)(,([0-9]+))? @@.*/\2 \4/p' \
+        | awk '{ c = ($2 == "") ? 1 : $2; if (c > 0) printf "--lines=%d:%d ", $1, $1 + c - 1 }')
+    [ -n "$ranges" ] || continue
+
+    git cat-file blob "$old" > "$tmp/blob"
+    # shellcheck disable=SC2086
+    clang-format --style=file $ranges "$tmp/blob" > "$tmp/fmt" 2>"$tmp/err" || {
+        echo "pre-commit: clang-format failed on $f:" >&2
+        cat "$tmp/err" >&2
+        exit 1
+    }
+    cmp -s "$tmp/blob" "$tmp/fmt" && continue
+
+    sha=$(git hash-object -w "$tmp/fmt") || exit 1
+    git update-index --cacheinfo "100644,$sha,$f" || exit 1
+    changed=$((changed + 1))
+
+    if [ "$same" = "1" ]; then
+        cp "$tmp/fmt" "$f"
+        echo "pre-commit: formatted changed lines of $f (index + worktree)"
+    else
+        echo "pre-commit: formatted changed lines of $f (index only; worktree has unstaged changes)"
+    fi
+done < "$tmp/state"
+
+[ "$changed" -gt 0 ] && \
+    echo "pre-commit: $changed file(s) reformatted and re-staged"
+exit 0

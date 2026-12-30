@@ -71,6 +71,40 @@ Recommended posture:
 
 Known uncovered execution sinks include `error_log()`, `imap_open()`, `FFI` (when `ffi.enable=true`), and `include`/`require` of attacker-controlled files. `mail()` and `mb_send_mail()` are hooked (5th-parameter sendmail argument injection and the `putenv()`/`LD_PRELOAD` chain). See the full documentation for details.
 
+## Rule grammar (rules.conf / whitelist.conf)
+
+The same grammar applies to `guard.rules_file` and
+`guard.whitelist_file`:
+
+```
+<function> <args-regex> [field=pattern ...] [action=log|block]
+```
+
+- `<function>` — hooked function name, or `*` (any function; wildcard
+  rules are matched with a linear pass and do not disable the
+  per-function index).
+- `<args-regex>` — POSIX ERE against the stringified arguments; `*` or
+  empty matches anything.  Quote patterns containing spaces.
+- `field=pattern` — optional ANDed conditions: `header=<glob>` (whole
+  serialized header blob), `header.<Name>=<glob>` (name
+  case-insensitive), `user_agent=<glob>`, `file=<glob>`,
+  `backtrace_file=<glob>`.  A value of exactly `*` is a no-op; inside a
+  value `*` is a glob wildcard that also matches `/`.
+- `action=log` — record the matched rule but never block (staged
+  rollout); a matching blocking rule still wins regardless of order.
+
+Examples:
+
+```ini
+exec        \b(rm|curl|wget)\b
+*           \beval\b        header.referer=*  action=log
+exec        .*              file=/var/www/cron/*     user_agent=*
+```
+
+`header.referer=*` in the second line is deliberately a no-op example of
+the `*` value; whitelist entries keyed on `header=`/`user_agent=` are
+warned about at load time (client-controlled, full bypass).
+
 ## Quick Start
 
 ### APT repository (recommended)
@@ -176,6 +210,23 @@ Run these checks from the repository root.
 | Check PHP-FPM and Apache | [Docker smoke test](tests/sapi-smoke.sh) | `bash tests/sapi-smoke.sh 8.3` (optional, requires Docker) |
 | Build an Ubuntu package | [Package script](tools/package.sh), [templates](packaging/) | On a PHP 8.3 build host, run `bash tools/package.sh --source 8.3`, then `bash tests/check-deb.sh pkg/*.deb 8.3` with exactly one DEB in `pkg/`. |
 | Configure WeCom notifications | [Notifier](guard-notifier.py), [sample settings](notifier.env.example) | `python3 guard-notifier.py --check` validates the configuration offline. |
+
+## Development
+
+- **Auto-formatting on commit.**  Run `make hooks` once per clone — it
+  sets `git config core.hooksPath .githooks`, so every commit runs
+  `.githooks/pre-commit`: the **changed lines** of staged `.c`/`.h`
+  files are formatted with `clang-format` (style in
+  [`.clang-format`](.clang-format)) and re-staged before the commit
+  lands — untouched code is never reformatted.  The hook reads the
+  **staged** content (unstaged edits are never pulled into the commit)
+  and only rewrites the worktree file when it matched the staged
+  content.  If `clang-format` is not installed the commit proceeds with
+  a warning; set `GUARD_STRICT_FORMAT=1` to fail instead.
+- **Build and test.**  `make` builds for every detected PHP version
+  (`build.sh`); the CI matrix (`.github/workflows/test.yml`) runs the
+  functional tests in `tests/` on PHP 7.0–8.7 NTS plus ZTS rows for
+  8.1/8.3/8.5.
 
 ## Support the project
 

@@ -39,7 +39,11 @@ build_for() {
     echo "=== Building for PHP ${ver} ==="
     rm -rf "$bdir"
     mkdir -p "$bdir"
-    cp "${SRC_DIR}/guard.c" "${SRC_DIR}/config.m4" "$bdir/"
+    cp "${SRC_DIR}/guard.c" "${SRC_DIR}/guard_log.c" \
+       "${SRC_DIR}/guard_policy.c" "${SRC_DIR}/guard_rules.c" \
+       "${SRC_DIR}/guard_internal.h" "${SRC_DIR}/guard_log.h" \
+       "${SRC_DIR}/guard_policy.h" "${SRC_DIR}/guard_rules.h" \
+       "${SRC_DIR}/config.m4" "$bdir/"
 
     (
         cd "$bdir"

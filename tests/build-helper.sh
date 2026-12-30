@@ -8,7 +8,10 @@ tmp_real=$(realpath -e -- "$tmp") && tmp=$tmp_real || exit 1
 bin="$tmp/bin"
 mkdir -p "$bin"
 cp "$repo/build.sh" "$tmp/build.sh" && chmod -x "$tmp/build.sh"
-: > "$tmp/guard.c"; : > "$tmp/config.m4"
+: > "$tmp/guard.c"; : > "$tmp/guard_log.c"; : > "$tmp/guard_policy.c"
+: > "$tmp/guard_rules.c"
+: > "$tmp/guard_internal.h"; : > "$tmp/guard_log.h"
+: > "$tmp/guard_policy.h"; : > "$tmp/guard_rules.h"; : > "$tmp/config.m4"
 
 cat > "$bin/phpize8.2" <<'EOF'
 #!/usr/bin/env bash

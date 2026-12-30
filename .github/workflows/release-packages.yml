@@ -37,14 +37,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install build dependencies (container rows)
-        if: matrix.container != ''
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends \
-            build-essential debhelper dh-php \
-            ca-certificates gnupg
-
       - name: Set up PHP ${{ matrix.php }}
         uses: shivammathur/setup-php@v2
         with:

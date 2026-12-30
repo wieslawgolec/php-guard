@@ -18,7 +18,7 @@ CONF_D       := /etc/php/$(1)/$(2)/conf.d
 EXT_DIR      := $(shell php-config$(1) --extension-dir 2>/dev/null)
 
 # Keep build-* out of .PHONY so GNU Make matches the build-% pattern rule.
-.PHONY: all clean install uninstall enable disable test FORCE
+.PHONY: all clean install uninstall enable disable test hooks FORCE
 
 # ----------------------------------------------------------------------
 # Build
@@ -37,6 +37,19 @@ build-%: FORCE
 
 clean:
 	rm -rf build
+
+# ----------------------------------------------------------------------
+# Development helpers
+# ----------------------------------------------------------------------
+# Enable the auto-format pre-commit hook: git runs .githooks/pre-commit
+# on every commit, which formats the CHANGED LINES of the staged .c/.h
+# files with clang-format (.clang-format) and re-stages the result.
+# Untouched code is never reformatted; unstaged work is never pulled
+# into the commit; clang-format missing only warns (set
+# GUARD_STRICT_FORMAT=1 to make it fail instead).
+hooks:
+	git config core.hooksPath .githooks
+	@echo "Enabled: commits now run .githooks/pre-commit (clang-format on staged C/H files)."
 
 # ----------------------------------------------------------------------
 # Install / Uninstall

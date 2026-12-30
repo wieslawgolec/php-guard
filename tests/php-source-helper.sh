@@ -17,6 +17,10 @@ set -euo pipefail
 #   - the 8.7 (git master) flow: git clone, host-toolchain checks,
 #     buildconf, and no toolchain source-builds when the host tools are
 #     already sufficient
+#   - the 8.7 flow without a host PHP (a bare ubuntu:20.04 container):
+#     a bootstrap PHP 8.6 is built by re-invoking the script — through
+#     bash, on a deliberately non-executable copy, which is how the file
+#     is checked out (git mode 100644) and how CI runs it
 
 repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 script="$repo/tools/build-php-source.sh"
@@ -34,11 +38,14 @@ pass() { echo "PASS [$1]"; }
 # ---------------------------------------------------------------------------
 cat > "$bin/php" <<'EOF'
 #!/usr/bin/env bash
-# The stub reports two different versions, depending on how it is
-# invoked: as the *installed* PHP ($STUB_PREFIX/bin/php — created by the
-# make stub) it reports STUB_INSTALLED_VERSION; as a *host* PHP on PATH
-# (e.g. the gen_stub.php runner for 8.7) it reports STUB_PHP_VERSION.
+# The stub reports different versions depending on how it is invoked: as
+# an *installed* PHP it reports STUB_INSTALLED_VERSION for the copy under
+# $STUB_PREFIX/bin (created by the make stub) and STUB_BOOTSTRAP_VERSION
+# for the one under $STUB_BOOTSTRAP_PREFIX/bin (the bootstrap PHP 8.6 of
+# the 8.7 flow); as a *host* PHP on PATH (e.g. the gen_stub.php runner for
+# 8.7) it reports STUB_PHP_VERSION.
 case "$0" in
+  "${STUB_BOOTSTRAP_PREFIX:-/no/such}/bin/php") ver="${STUB_BOOTSTRAP_VERSION:-8.6.9}" ;;
   "${STUB_PREFIX:-/no/such}/bin/php") ver="${STUB_INSTALLED_VERSION:-8.7-dev}" ;;
   *) ver="${STUB_PHP_VERSION:-8.6.9}" ;;
 esac
@@ -71,15 +78,20 @@ EOF
 
 cat > "$bin/php-config" <<'EOF'
 #!/usr/bin/env bash
-# Same installed/host split as the php stub: the copy living in the
-# prefix reports STUB_INSTALLED_VERSION, the host copy STUB_PHP_VERSION.
+# Same installed/host split as the php stub (plus the per-prefix extension
+# dir): the copy under $STUB_PREFIX reports STUB_INSTALLED_VERSION /
+# STUB_EXT_DIR, the bootstrap copy STUB_BOOTSTRAP_VERSION /
+# STUB_BOOTSTRAP_EXT_DIR, a host copy STUB_PHP_VERSION / STUB_EXT_DIR.
 case "$0" in
-  "${STUB_PREFIX:-/no/such}/bin/php-config") ver="${STUB_INSTALLED_VERSION:-8.7-dev}" ;;
-  *) ver="${STUB_PHP_VERSION:-8.6.9}" ;;
+  "${STUB_BOOTSTRAP_PREFIX:-/no/such}/bin/php-config")
+    ver="${STUB_BOOTSTRAP_VERSION:-8.6.9}"; ext="${STUB_BOOTSTRAP_EXT_DIR:-/usr/lib/php/20261112}" ;;
+  "${STUB_PREFIX:-/no/such}/bin/php-config")
+    ver="${STUB_INSTALLED_VERSION:-8.7-dev}"; ext="${STUB_EXT_DIR:-/usr/lib/php/20261112}" ;;
+  *) ver="${STUB_PHP_VERSION:-8.6.9}"; ext="${STUB_EXT_DIR:-/usr/lib/php/20261112}" ;;
 esac
 case "${1:-}" in
   --version) echo "$ver" ;;
-  --extension-dir) echo "${STUB_EXT_DIR:-/usr/lib/php/20261112}" ;;
+  --extension-dir) echo "$ext" ;;
   *) exit 0 ;;
 esac
 EOF
@@ -170,16 +182,23 @@ chmod +x "$bin/curl"
 # make stub: "make -jN" records the build, "make install" populates
 # $STUB_PREFIX/bin with the php/php-config/phpize stubs and $STUB_PREFIX/lib
 # with the ini files (the script's idempotence check requires php.ini).
+# In the 8.7 bootstrap flow two builds happen in one run: the bootstrap
+# PHP 8.6 from its release tarball (<workdir>/php-<ver>) and master from
+# the git clone (<workdir>/php-src); each install is routed to its prefix.
 cat > "$bin/make" <<'EOF'
 #!/usr/bin/env bash
 if [ "${1:-}" = "install" ]; then
-  mkdir -p "$STUB_PREFIX/bin" "$STUB_PREFIX/lib"
-  cp "$STUB_BIN_DIR/php" "$STUB_PREFIX/bin/php"
-  cp "$STUB_BIN_DIR/php-config" "$STUB_PREFIX/bin/php-config"
-  cp "$STUB_BIN_DIR/phpize" "$STUB_PREFIX/bin/phpize"
-  : > "$STUB_PREFIX/lib/php.ini"
-  : > "$STUB_PREFIX/lib/php.ini-development"
-  : > "$STUB_PREFIX/lib/php.ini-production"
+  case "$PWD" in
+    */php-src) prefix="$STUB_PREFIX" ;;
+    *) prefix="${STUB_BOOTSTRAP_PREFIX:-$STUB_PREFIX}" ;;
+  esac
+  mkdir -p "$prefix/bin" "$prefix/lib"
+  cp "$STUB_BIN_DIR/php" "$prefix/bin/php"
+  cp "$STUB_BIN_DIR/php-config" "$prefix/bin/php-config"
+  cp "$STUB_BIN_DIR/phpize" "$prefix/bin/phpize"
+  : > "$prefix/lib/php.ini"
+  : > "$prefix/lib/php.ini-development"
+  : > "$prefix/lib/php.ini-production"
 fi
 exit 0
 EOF
@@ -334,12 +353,13 @@ EOF
 chmod +x "$bin/git"
 
 # Host toolchain stubs: bison 3.5.1 (>= 3.0), autoconf 2.72 (>= 2.71),
-# re2c 3.1 (>= 1.0.3) and a host PHP 8.3 for gen_stub.php — everything
-# sufficient, so no toolchain source-builds may happen (the curl stub
-# would fail those).
+# re2c 1.3 (focal's package version — the lowest the 8.7 rows rely on
+# when they apt-install it; master needs >= 1.0.3) and a host PHP 8.3 for
+# gen_stub.php — everything sufficient, so no toolchain source-builds may
+# happen (the curl stub would fail those).
 printf '#!/usr/bin/env bash\necho "bison (GNU Bison) 3.5.1"\n' > "$bin/bison"
 printf '#!/usr/bin/env bash\necho "autoconf (GNU Autoconf) 2.72"\n' > "$bin/autoconf"
-printf '#!/usr/bin/env bash\necho "re2c 3.1"\n' > "$bin/re2c"
+printf '#!/usr/bin/env bash\necho "re2c 1.3"\n' > "$bin/re2c"
 chmod +x "$bin/bison" "$bin/autoconf" "$bin/re2c"
 
 export STUB_PHP_VERSION=8.3.16 STUB_EXT_DIR=/usr/lib/php/20230831 STUB_PHP_ZTS=0
@@ -358,6 +378,63 @@ grep -Fq "EXTENSION_DIR=/usr/lib/php/20261113" "$STUB_CONFIGURE_LOG" || fail "8.
 grep -Fq "Using host PHP 8.3 for gen_stub.php" <<<"$out" || fail "host php detection missing: $out"
 grep -Fq "OK: PHP 8.7 NTS installed at $PREFIX2" <<<"$out" || fail "8.7 success line missing: $out"
 pass "8.7 flow: git clone + buildconf + host toolchain reused"
+
+# --- 8.7 with NO host PHP: the bootstrap PHP 8.6 ---------------------------
+# This is the branch a bare ubuntu:20.04 container takes (no PHP binary on
+# PATH): the script must re-invoke ITSELF for 8.6 — through bash, exactly
+# like CI does, since the file is checked out non-executable (git mode
+# 100644) — and then finish the 8.7 build with that PHP on PATH.  The
+# script is run from a deliberately non-executable copy: a bare "$0"
+# self-invocation dies here with "Permission denied" (exit 126), the CI
+# failure this guards against.
+mkdir -p "$tmp/nx/tools"
+cp "$script" "$tmp/nx/tools/build-php-source.sh"
+chmod 644 "$tmp/nx/tools/build-php-source.sh"
+
+# A release-8.6 tarball for the bootstrap build (served by the curl stub).
+boot_root="$tmp/src-boot-8.6"
+rm -rf -- "$boot_root" "$tmp/php-8.6.9.tar.gz"
+mkdir -p "$boot_root"
+make_fake_source modern 8.6.9 20261112 "$boot_root"
+tar -czf "$tmp/php-8.6.9.tar.gz" -C "$boot_root" "php-8.6.9"
+printf '{"version":"8.6.9","source":[{"filename":"php-8.6.9.tar.gz","sha256":"%s"}]}\n' \
+  "$(sha256sum "$tmp/php-8.6.9.tar.gz" | awk '{print $1}')" > "$tmp/json-boot"
+export STUB_JSON_FILE="$tmp/json-boot" STUB_TARBALL="$tmp/php-8.6.9.tar.gz" \
+       STUB_TARBALL_NAME="php-8.6.9.tar.gz"
+
+# The make stub copies the installed binaries from STUB_BIN_DIR: point it
+# at a holding dir so the host copies can be parked off PATH for the run.
+mkdir -p "$tmp/stubs"
+cp "$bin/php" "$bin/php-config" "$bin/phpize" "$tmp/stubs/"
+export STUB_BIN_DIR="$tmp/stubs"
+
+BOOT="$PREFIX2/deps/bootstrap-php"
+rm -rf "$PREFIX2"
+export STUB_PREFIX="$PREFIX2" STUB_INSTALLED_VERSION=8.7.0-dev STUB_EXT_DIR=/usr/lib/php/20261113
+export STUB_BOOTSTRAP_PREFIX="$BOOT" STUB_BOOTSTRAP_VERSION=8.6.9 \
+       STUB_BOOTSTRAP_EXT_DIR=/usr/lib/php/20261112
+: > "$STUB_BUILDCONF_LOG"
+
+park="$tmp/parked"
+rm -rf -- "$park"
+mkdir -p "$park"
+mv "$bin/php" "$bin/php-config" "$bin/phpize" "$park/"
+out="$(bash "$tmp/nx/tools/build-php-source.sh" 8.7 --prefix "$PREFIX2" 2>&1)" && rc=0 || rc=$?
+mv "$park/php" "$park/php-config" "$park/phpize" "$bin/"
+unset STUB_BOOTSTRAP_PREFIX STUB_BOOTSTRAP_VERSION STUB_BOOTSTRAP_EXT_DIR
+
+[ "$rc" -eq 0 ] || fail "8.7 bootstrap flow rc=$rc: $out"
+grep -Fq "No host PHP >= 8.1 found: building bootstrap PHP 8.6 first" <<<"$out" || fail "bootstrap decision missing: $out"
+grep -Fq "Permission denied" <<<"$out" && fail "bootstrap re-invoked the script directly instead of via bash: $out"
+grep -Fq "bootstrap PHP build requested inside a bootstrap PHP build" <<<"$out" \
+  && fail "recursion guard tripped on the first bootstrap level: $out"
+grep -Fq "OK: PHP 8.6 NTS installed at $BOOT" <<<"$out" || fail "bootstrap PHP 8.6 not built: $out"
+[ -x "$BOOT/bin/php" ] || fail "bootstrap prefix not populated by make install"
+grep -Fq "Using host PHP" <<<"$out" && fail "reported a host PHP where there is none: $out"
+grep -Fq -- "--force" "$STUB_BUILDCONF_LOG" || fail "buildconf --force not invoked after the bootstrap"
+grep -Fq "OK: PHP 8.7 NTS installed at $PREFIX2" <<<"$out" || fail "8.7 success line missing after bootstrap: $out"
+[ -x "$PREFIX2/bin/php" ] || fail "8.7 prefix not populated"
+pass "8.7 flow: no host PHP -> bootstrap PHP 8.6 via bash re-invocation of a non-executable script"
 
 # A stale host toolchain must trigger the toolchain source-builds — the
 # curl stub refuses the autoconf download, and build_dep turns that into

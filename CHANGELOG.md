@@ -58,9 +58,11 @@ All notable changes to php-guard are documented here. Format follows
     sha256; PHP 8.7 comes from a git clone of master, bootstrapping
     what a raw checkout needs but a release tarball ships (autoconf
     ≥ 2.71 and re2c ≥ 1.0.3 are built from source into the prefix when
-    the system versions are too old — focal has autoconf 2.69 — and a
+    the system versions are too old — focal's autoconf 2.69 is, while
+    its re2c 1.3 suffices, so the focal rows apt-install it — and a
     host PHP ≥ 8.1 for `gen_stub.php` is built with the script itself
-    when none is present);
+    when none is present, re-invoked through bash since the script is
+    not executable);
   - installs into `/usr/local/php/<X.Y>[-zts]` and overrides the
     extension directory to the Debian layout —
     `/usr/lib/php/<ZEND_MODULE_API_NO>` (NTS) or `.../<ABI>-zts`

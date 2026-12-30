@@ -44,7 +44,9 @@
 # up automatically when the system versions are insufficient:
 #   - autoconf >= 2.71  (focal ships 2.69 -> autoconf 2.72 is built from
 #     source into <prefix>/deps)
-#   - re2c >= 1.0.3    (built from source into <prefix>/deps if missing)
+#   - re2c >= 1.0.3    (focal ships 1.3, which is enough — the CI rows
+#     apt-install it; only a missing/older re2c is built from source into
+#     <prefix>/deps)
 #   - bison >= 3.0     (must be installed on the host; focal's 3.5.1 is
 #     fine)
 #   - a host PHP >= 8.1 on PATH to run gen_stub.php (a bootstrap PHP 8.6
@@ -63,6 +65,14 @@
 set -euo pipefail
 
 die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
+
+# Absolute path of this script, resolved once.  The 8.7 flow re-invokes it
+# for the bootstrap PHP build — always through bash (the file is committed
+# as 100644, i.e. NOT executable, exactly as CI runs it: `bash
+# tools/build-php-source.sh`), so a bare "$0" would die with "Permission
+# denied"; and by absolute path, so the re-invocation does not depend on
+# the caller's working directory.
+SELF="$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/$(basename -- "${BASH_SOURCE[0]}")"
 
 # ---------------------------------------------------------------------------
 # Argument parsing
@@ -320,7 +330,7 @@ if [[ "$PHP_VER" == "8.7" ]]; then
       die "bootstrap PHP build requested inside a bootstrap PHP build"
     fi
     echo "=== No host PHP >= 8.1 found: building bootstrap PHP 8.6 first ==="
-    BOOTSTRAP_PHP=1 "$0" 8.6 --prefix "$DEPS_PREFIX/bootstrap-php" --jobs "$JOBS"
+    BOOTSTRAP_PHP=1 bash "$SELF" 8.6 --prefix "$DEPS_PREFIX/bootstrap-php" --jobs "$JOBS"
   else
     echo "Using host PHP ${HOST_VER} for gen_stub.php"
   fi

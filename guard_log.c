@@ -12,6 +12,12 @@
  * (declared in guard_internal.h). */
 pthread_mutex_t guard_log_mutex = PTHREAD_MUTEX_INITIALIZER;
 
+/* Redaction helpers (defined further down; used by guard_write_log
+ * before their definitions). */
+static zend_bool guard_key_is_secret(const char *key, size_t len);
+static char *guard_secret_shape(const char *v, size_t len);
+static char *guard_redact_putenv_arg(const char *s, size_t len);
+
 zend_string *get_server_var(const char *key)
 {
     zval *val = NULL;
@@ -134,6 +140,51 @@ char *guard_cap_args(const char *s, size_t len, size_t *out_len)
     return out;
 }
 
+/* Redact a stringified putenv() argument ("NAME=VALUE"): when the name
+ * is secret-looking, replace the value with its ERE shape.  Returns a
+ * malloc'd replacement, or NULL when the argument is not secret (the
+ * caller keeps the original).  Env names are matched with the same
+ * lowercased substring test as request keys — case-insensitive on
+ * purpose, so "Secret_Token=x" is redacted too (fail-safe). */
+static char *guard_redact_putenv_arg(const char *s, size_t len)
+{
+    const char *eq;
+    size_t name_len;
+    char *shape;
+    char *out;
+    size_t o = 0;
+
+    if (!GUARD_G(redact_putenv)) {
+        return NULL;
+    }
+    eq = memchr(s, '=', len);
+    if (!eq || eq == s) {
+        return NULL;             /* no "NAME=" part: nothing to redact */
+    }
+    name_len = (size_t)(eq - s);
+    if (!guard_key_is_secret(s, name_len)) {
+        return NULL;
+    }
+
+    shape = guard_secret_shape(eq + 1, len - name_len - 1);
+    if (!shape) {
+        return NULL;
+    }
+    out = malloc(name_len + 1 + strlen(shape) + 1);
+    if (!out) {
+        free(shape);
+        return NULL;
+    }
+    memcpy(out, s, name_len);
+    o = name_len;
+    out[o++] = '=';
+    memcpy(out + o, shape, strlen(shape));
+    o += strlen(shape);
+    out[o] = '\0';
+    free(shape);
+    return out;
+}
+
 void guard_format_backtrace(smart_str *out)
 {
     zval bt;
@@ -183,13 +234,18 @@ static void guard_ensure_request_vars(void)
 }
 
 /* Fail-safe key test: a key longer than the buffer (or containing a
- * secret-looking word after lowercasing) is treated as secret. */
+ * secret-looking word after lowercasing) is treated as secret.  Words
+ * match as substrings on purpose (fail-safe: "apikey", "auth_token",
+ * "secret_key" all hit).  "key" is deliberately broad — a key named
+ * "monkey" gets redacted too, which is acceptable for a fail-safe
+ * redactor. */
 static zend_bool guard_key_is_secret(const char *key, size_t len)
 {
     static const char *words[] = {
         "password", "passwd", "pwd", "pass", "secret", "token",
         "apikey", "api_key", "auth", "authorization", "credential",
-        "private", NULL
+        "private", "session", "sessid", "csrf", "key", "jwt",
+        "preload", NULL
     };
     char lc[256];
 
@@ -206,6 +262,222 @@ static zend_bool guard_key_is_secret(const char *key, size_t len)
         }
     }
     return 0;
+}
+
+/* Build a POSIX ERE fragment describing a redacted value so whitelist
+ * rules can be authored straight from the log line: the shape is meant
+ * to be pasted into rules.conf / whitelist.conf as-is.  Examples:
+ *   "1234"          -> [0-9]{4}
+ *   "d41d8cd9..."   -> [0-9a-f]{32}
+ *   "aBc-123_xyz"   -> [A-Za-z0-9_-]{11}
+ *   eyXX.eyYY.zz    -> [A-Za-z0-9_-]+.[A-Za-z0-9_-]+.[A-Za-z0-9_-]+
+ *   "p@ssw0rd!"     -> [A-Za-z0-9@!]{8}
+ * Long captures use an open-ended interval ({4096,}) because the value
+ * may be truncated by guard.max_arg_length.  The fragment never
+ * contains backslashes, spaces or commas (backslashes would be escaped
+ * by guard_escape(), spaces/commas would break the ", "-separated
+ * vars-field format), and '.' is emitted unescaped (it matches any
+ * character — slightly looser than the truth).  Returns a malloc'd
+ * string or NULL on allocation failure. */
+static char *guard_secret_shape(const char *v, size_t len)
+{
+    char buf[160];
+    char ccl[64];
+    size_t o = 0;
+    size_t i;
+    zend_bool has_upper = 0, has_lower = 0, has_digit = 0;
+    zend_bool hex_lower = 1, hex_mixed = 1, alnum_only = 1, b64url = 1;
+    zend_bool printable = 1, has_space = 0, hazard = 0;
+    zend_bool has_dash = 0, has_underscore = 0, has_dot = 0;
+    int dots = 0, specials = 0;
+    char sp[8];
+    size_t spn = 0;
+    size_t shown = len > 4096 ? 4096 : len;
+    const char *rep = (len > 4096) ? "," : "";
+
+    if (len == 0) {
+        return strdup("(redacted:empty)");
+    }
+    for (i = 0; i < shown; i++) {
+        unsigned char c = (unsigned char)v[i];
+        if (c >= 'A' && c <= 'Z') {
+            has_upper = 1;
+        } else if (c >= 'a' && c <= 'z') {
+            has_lower = 1;
+        } else if (c >= '0' && c <= '9') {
+            has_digit = 1;
+        } else if (c == ' ' || (c >= 0x09 && c <= 0x0d)) {
+            has_space = 1;
+        }
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+            hex_lower = 0;
+        }
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+              (c >= 'A' && c <= 'F'))) {
+            hex_mixed = 0;
+        }
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+              (c >= 'A' && c <= 'Z'))) {
+            alnum_only = 0;
+        }
+        if (c != '.' && !((c >= '0' && c <= '9') ||
+                          (c >= 'a' && c <= 'z') ||
+                          (c >= 'A' && c <= 'Z') || c == '-' ||
+                          c == '_' || c == '+' || c == '/' ||
+                          c == '=')) {
+            b64url = 0;      /* dots are allowed (JWT segments) */
+        }
+        if (c < 0x20 || c == 0x7f || c >= 0x80) {
+            printable = 0;
+        }
+        if (c == '-') {
+            has_dash = 1;
+        }
+        if (c == '_') {
+            has_underscore = 1;
+        }
+        if (c == '.') {
+            has_dot = 1;
+            dots++;
+        }
+        if (c != '-' && c != '_' && c != '.' &&
+            !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'z') &&
+            !(c >= 'A' && c <= 'Z')) {
+            size_t j;
+            zend_bool known = 0;
+            if (c == '[' || c == '^') {
+                hazard = 1;      /* not safely listable in [..] */
+            }
+            for (j = 0; j < spn; j++) {
+                if (sp[j] == (char)c) {
+                    known = 1;
+                    break;
+                }
+            }
+            if (!known) {
+                if (spn < sizeof(sp)) {
+                    sp[spn++] = (char)c;
+                }
+                specials++;
+            }
+        }
+    }
+
+    /* JWT shape: three dot-separated base64url segments. */
+    if (dots == 2 && b64url && has_upper && has_lower && has_digit &&
+        shown >= 16) {
+        return strdup("[A-Za-z0-9_-]+.[A-Za-z0-9_-]+.[A-Za-z0-9_-]+");
+    }
+
+    /* Compose the observed character classes for a bracket expression. */
+    if (has_upper && o + 3 < sizeof(ccl)) {
+        ccl[o++] = 'A'; ccl[o++] = '-'; ccl[o++] = 'Z';
+    }
+    if (has_lower && o + 3 < sizeof(ccl)) {
+        ccl[o++] = 'a'; ccl[o++] = '-'; ccl[o++] = 'z';
+    }
+    if (has_digit && o + 3 < sizeof(ccl)) {
+        ccl[o++] = '0'; ccl[o++] = '-'; ccl[o++] = '9';
+    }
+    ccl[o] = '\0';
+
+    if (alnum_only && o > 0) {
+        snprintf(buf, sizeof(buf), "[%s]{%zu%s}", ccl, shown, rep);
+        return strdup(buf);
+    }
+    if (hex_lower && has_digit && has_lower && !has_upper) {
+        snprintf(buf, sizeof(buf), "[0-9a-f]{%zu%s}", shown, rep);
+        return strdup(buf);
+    }
+    if (hex_mixed && has_digit && (has_lower || has_upper)) {
+        snprintf(buf, sizeof(buf), "[0-9a-fA-F]{%zu%s}", shown, rep);
+        return strdup(buf);
+    }
+    if (b64url && spn == 0 && o > 0) {
+        /* Only alnum plus the - _ . separators (base64url-style token):
+         * observed classes plus the separators actually present. */
+        if (has_underscore && o + 1 < sizeof(ccl)) {
+            ccl[o++] = '_';
+        }
+        if (has_dot && o + 1 < sizeof(ccl)) {
+            ccl[o++] = '.';
+        }
+        if (has_dash && o + 1 < sizeof(ccl)) {
+            ccl[o++] = '-';      /* '-' last: literal, not a range */
+        }
+        ccl[o] = '\0';
+        snprintf(buf, sizeof(buf), "[%s]{%zu%s}", ccl, shown, rep);
+        return strdup(buf);
+    }
+
+    /* Generic: list the distinct printable specials (max 8) alongside
+     * the observed classes. */
+    if (specials > 0 && specials <= 8 && !has_space && printable &&
+        !hazard && o > 0) {
+        size_t j;
+        for (j = 0; j < spn && o + 1 < sizeof(ccl); j++) {
+            char c = sp[j];
+            if (c == ']') {
+                /* ']' must be the first character of a bracket
+                 * expression; shift the classes one right. */
+                if (o + 1 < sizeof(ccl)) {
+                    memmove(ccl + 1, ccl, o);
+                    ccl[0] = ']';
+                    o++;
+                }
+                continue;
+            }
+            ccl[o++] = c;
+        }
+        if (has_underscore && o + 1 < sizeof(ccl)) {
+            ccl[o++] = '_';
+        }
+        if (has_dot && o + 1 < sizeof(ccl)) {
+            ccl[o++] = '.';
+        }
+        if (has_dash && o + 1 < sizeof(ccl)) {
+            ccl[o++] = '-';      /* '-' last: literal, not a range */
+        }
+        ccl[o] = '\0';
+        snprintf(buf, sizeof(buf), "[%s]{%zu%s}", ccl, shown, rep);
+        return strdup(buf);
+    }
+    if (!has_space && printable) {
+        snprintf(buf, sizeof(buf), "[^[:space:]]{%zu%s}", shown, rep);
+        return strdup(buf);
+    }
+    snprintf(buf, sizeof(buf), ".{%zu%s}", shown, rep);
+    return strdup(buf);
+}
+
+/* Render one request-variable VALUE for the vars field (the switch
+ * shared by the plain and the redacted paths). */
+static void guard_append_value_render(smart_str *out, zval *v)
+{
+    switch (Z_TYPE_P(v)) {
+        case IS_STRING:
+            smart_str_append(out, Z_STR_P(v));
+            break;
+        case IS_LONG:
+            smart_str_append_long(out, Z_LVAL_P(v));
+            break;
+        case IS_DOUBLE:
+            guard_append_double(out, Z_DVAL_P(v),
+                                (int) PG(serialize_precision), 1);
+            break;
+        case IS_TRUE:
+            smart_str_appendl(out, "true", 4);
+            break;
+        case IS_FALSE:
+            smart_str_appendl(out, "false", 5);
+            break;
+        case IS_NULL:
+            smart_str_appendl(out, "null", 4);
+            break;
+        default:
+            smart_str_appendl(out, "<value>", 7);
+            break;
+    }
 }
 
 static void guard_append_request_vars(smart_str *out)
@@ -257,37 +529,34 @@ static void guard_append_request_vars(smart_str *out)
             }
             ZVAL_DEREF(v);
             if (k && guard_key_is_secret(ZSTR_VAL(k), ZSTR_LEN(k))) {
+                /* Redacted: show an ERE shape of the value (see
+                 * guard_secret_shape()) instead of a bare "***" so a
+                 * whitelist rule can be written straight from the log
+                 * line. */
+                smart_str tmp = {0};
+                char *shape;
+                guard_append_value_render(&tmp, v);
+                smart_str_0(&tmp);
+                shape = tmp.s ? guard_secret_shape(ZSTR_VAL(tmp.s),
+                                                   ZSTR_LEN(tmp.s))
+                              : NULL;
                 smart_str_append(out, k);
-                smart_str_appendl(out, "=***", 4);
+                smart_str_appendc(out, '=');
+                if (shape) {
+                    smart_str_appendl(out, shape, strlen(shape));
+                    free(shape);
+                } else {
+                    smart_str_appendl(out, "(redacted)", 10);
+                }
+                if (tmp.s) {
+                    zend_string_release(tmp.s);
+                }
             } else {
                 if (k) {
                     smart_str_append(out, k);
                     smart_str_appendc(out, '=');
                 }
-                switch (Z_TYPE_P(v)) {
-                    case IS_STRING:
-                        smart_str_append(out, Z_STR_P(v));
-                        break;
-                    case IS_LONG:
-                        smart_str_append_long(out, Z_LVAL_P(v));
-                        break;
-                    case IS_DOUBLE:
-                        guard_append_double(out, Z_DVAL_P(v),
-                                            (int) PG(serialize_precision), 1);
-                        break;
-                    case IS_TRUE:
-                        smart_str_appendl(out, "true", 4);
-                        break;
-                    case IS_FALSE:
-                        smart_str_appendl(out, "false", 5);
-                        break;
-                    case IS_NULL:
-                        smart_str_appendl(out, "null", 4);
-                        break;
-                    default:
-                        smart_str_appendl(out, "<value>", 7);
-                        break;
-                }
+                guard_append_value_render(out, v);
             }
             n++;
         } ZEND_HASH_FOREACH_END();
@@ -644,6 +913,30 @@ static void guard_syslog_emit(const char *func_name, const char *args_str,
 
     if (atomic_exchange(&opened, 1) == 0) {
         openlog("php-guard", LOG_PID, LOG_AUTH);
+        /* openlog() and syslog() never report failures: without a
+         * syslog daemon listening on /dev/log every message is
+         * silently dropped, so log_channel=syslog|both would quietly
+         * lose all BLOCK events.  Probe the socket once (openlog only
+         * queues messages — the daemon socket is what matters) so the
+         * misconfiguration surfaces in the PHP error log.  One-shot:
+         * a daemon started later still receives messages (glibc
+         * retries the connection), but the warning stays. */
+        {
+            int s = socket(AF_UNIX, SOCK_DGRAM, 0);
+            if (s >= 0) {
+                struct sockaddr_un sa;
+                memset(&sa, 0, sizeof(sa));
+                sa.sun_family = AF_UNIX;
+                strncpy(sa.sun_path, "/dev/log",
+                        sizeof(sa.sun_path) - 1);
+                if (connect(s, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+                    php_error_docref(NULL, E_WARNING,
+                        "guard: log_channel=syslog but no syslog daemon is "
+                        "listening on /dev/log; syslog events will be dropped");
+                }
+                close(s);
+            }
+        }
     }
 
     syslog(LOG_WARNING,
@@ -731,8 +1024,25 @@ void guard_write_log(
             ex = ex->prev_execute_data;
         }
     }
+    /* putenv() carries secrets (LD_PRELOAD, SMTP passwords, API keys
+     * handed to child processes) — redact the VALUE of secret-looking
+     * names for the LOG copy only.  Rule matching saw the raw args
+     * earlier, so rules are unaffected. */
+    char *putenv_redacted = NULL;
+    if (func_name && strcmp(func_name, "putenv") == 0) {
+        putenv_redacted = guard_redact_putenv_arg(args_str,
+                                                  strlen(args_str));
+        if (putenv_redacted) {
+            args_str = putenv_redacted;
+        }
+    }
+
     zend_string *file_esc = guard_escape(file, strlen(file));
     zend_string *esc      = guard_escape(args_str, strlen(args_str));
+    if (putenv_redacted) {
+        free(putenv_redacted);
+        putenv_redacted = NULL;
+    }
     zend_string *rule_esc = guard_escape(rule_str ? rule_str : "",
                                             rule_str ? strlen(rule_str) : 0);
 

@@ -8,11 +8,12 @@ in the [Security Model section of the README](README.md#security-model).
 
 ## What php-guard does
 
-- Hooks 13 PHP functions (`exec`, `system`, `shell_exec`, `passthru`,
+- Hooks 14 PHP functions (`exec`, `system`, `shell_exec`, `passthru`,
   `proc_open`, `popen`, `pcntl_exec`, `putenv`, `dl`, `assert`, `mail`,
-  `mb_send_mail`, `error_log`) plus `eval()` (via the
-  `zend_compile_string` hook) and include/require (a log-only
-  `zend_compile_file` visibility hook, `guard.include_hook=1`).
+  `mb_send_mail`, `error_log`, and `imap_open` when the imap extension
+  is loaded) plus `eval()` (via the `zend_compile_string` hook) and
+  include/require (a log-only `zend_compile_file` visibility hook,
+  `guard.include_hook=1`).
 - Evaluates rules (POSIX ERE on the stringified arguments + optional
   `field=glob` conditions) against every hooked call.
 - Modes: `log` (classify, never block), `block_all` (block unless
@@ -38,8 +39,10 @@ in the [Security Model section of the README](README.md#security-model).
 - **`include`/`require` and `error_log()` hooks are visibility-only.**
   They never block, in any mode.
 - Known uncovered sinks (warned about at startup where detectable):
-  `imap_open()` (CVE-2018-19518), `FFI::cdef()` when `ffi.enable=true`,
-  and anything reachable without going through a hooked function.
+  `FFI::cdef()` when `ffi.enable=true`, and anything reachable without
+  going through a hooked function.  `imap_open()` (CVE-2018-19518 — the
+  mailbox string reaches c-client and may invoke rsh/ssh) is hooked;
+  its startup warning asks for rules to cover it.
 
 ## Trust boundaries
 

@@ -419,6 +419,22 @@ jobs:
                 tests/test_mail_hooks.php
           RC_MAIL=$?
 
+          # ---- imap_open() hook (SKIPs without the imap extension) ----
+          # Add `imap` to the setup-php `extensions:` list above to make
+          # this step exercise the real hook; without imap it SKIPs.
+          : > /tmp/php-guard-rules-imap.txt
+          : > /tmp/php-guard-whitelist-imap.txt
+
+          run_with_gdb "imap_open hook" \
+            php $EXT -d guard.mode=block_pattern \
+                $OWN \
+                -d guard.allow_runtime_reload=1 \
+                -d guard.rules_file=/tmp/php-guard-rules-imap.txt \
+                -d guard.whitelist_file=/tmp/php-guard-whitelist-imap.txt \
+                -d guard.log_file=/tmp/php-guard-imap.log \
+                tests/test_imap_open.php
+          RC_IMAP=$?
+
           # ---- log-only include/require + error_log visibility hooks ----
           : > /tmp/php-guard-rules-inc.txt
           : > /tmp/php-guard-whitelist-inc.txt
@@ -473,6 +489,36 @@ jobs:
                 tests/test_request_vars.php
           RC_RVARS=$?
 
+          # ---- putenv() value redaction (default on + disabled run) ----
+          : > /tmp/php-guard-rules-ptv.txt
+          : > /tmp/php-guard-whitelist-ptv.txt
+
+          run_with_gdb "putenv redaction (default)" \
+            php $EXT -d guard.mode=block_pattern \
+                $OWN \
+                -d guard.redact_putenv=1 \
+                -d guard.allow_runtime_reload=1 \
+                -d guard.rules_file=/tmp/php-guard-rules-ptv.txt \
+                -d guard.whitelist_file=/tmp/php-guard-whitelist-ptv.txt \
+                -d guard.log_file=/tmp/php-guard-ptv.log \
+                tests/test_putenv_redact.php
+          RC_PTV=$?
+
+          : > /tmp/php-guard-rules-ptv0.txt
+          : > /tmp/php-guard-whitelist-ptv0.txt
+
+          run_with_gdb "putenv redaction disabled" \
+            env GUARD_PTV_NO_REDACT=1 \
+            php $EXT -d guard.mode=block_pattern \
+                $OWN \
+                -d guard.redact_putenv=0 \
+                -d guard.allow_runtime_reload=1 \
+                -d guard.rules_file=/tmp/php-guard-rules-ptv0.txt \
+                -d guard.whitelist_file=/tmp/php-guard-whitelist-ptv0.txt \
+                -d guard.log_file=/tmp/php-guard-ptv0.log \
+                tests/test_putenv_redact.php
+          RC_PTV0=$?
+
           # ---- cached log fd + rotation detection (includes ~2 s sleep) ----
           run_with_gdb "log rotation" \
             php $EXT -d guard.mode=log \
@@ -498,7 +544,7 @@ jobs:
                 tests/test_syslog_channel.php
           RC_SYSLOG=$?
 
-          echo "=== Result: LOG=$RC_LOG LOGHIT=$RC_LOGHIT BA=$RC_BA BP=$RC_BP EMPTY=$RC_EMPTY RL=$RC_RL NONE=$RC_NONE DIS=$RC_DIS POL=$RC_POL SYM=$RC_SYM ESC=$RC_ESC DEF=$RC_DEF OWNM=$RC_OWNM OWNW=$RC_OWNW ALLOW=$RC_ALLOW BYPASS=$RC_BYPASS FIELDS=$RC_FIELDS MRESET=$RC_MRESET PENV=$RC_PENV MAIL=$RC_MAIL INC=$RC_INC ALOG=$RC_ALOG BTLOG=$RC_BTLOG RVARS=$RC_RVARS ROT=$RC_ROT RID=$RC_RID SYSLOG=$RC_SYSLOG ==="
+          echo "=== Result: LOG=$RC_LOG LOGHIT=$RC_LOGHIT BA=$RC_BA BP=$RC_BP EMPTY=$RC_EMPTY RL=$RC_RL NONE=$RC_NONE DIS=$RC_DIS POL=$RC_POL SYM=$RC_SYM ESC=$RC_ESC DEF=$RC_DEF OWNM=$RC_OWNM OWNW=$RC_OWNW ALLOW=$RC_ALLOW BYPASS=$RC_BYPASS FIELDS=$RC_FIELDS MRESET=$RC_MRESET PENV=$RC_PENV MAIL=$RC_MAIL INC=$RC_INC IMAP=$RC_IMAP ALOG=$RC_ALOG BTLOG=$RC_BTLOG RVARS=$RC_RVARS PTV=$RC_PTV PTV0=$RC_PTV0 ROT=$RC_ROT RID=$RC_RID SYSLOG=$RC_SYSLOG ==="
           [ $RC_LOG   -eq 0 ] && \
           [ $RC_LOGHIT -eq 0 ] && \
           [ $RC_BA    -eq 0 ] && \
@@ -520,9 +566,12 @@ jobs:
           [ $RC_PENV   -eq 0 ] && \
           [ $RC_MAIL   -eq 0 ] && \
           [ $RC_INC    -eq 0 ] && \
+          [ $RC_IMAP   -eq 0 ] && \
           [ $RC_ALOG   -eq 0 ] && \
           [ $RC_BTLOG  -eq 0 ] && \
           [ $RC_RVARS  -eq 0 ] && \
+          [ $RC_PTV    -eq 0 ] && \
+          [ $RC_PTV0   -eq 0 ] && \
           [ $RC_ROT    -eq 0 ] && \
           [ $RC_RID    -eq 0 ] && \
           [ $RC_SYSLOG -eq 0 ]

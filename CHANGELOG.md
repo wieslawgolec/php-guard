@@ -7,6 +7,45 @@ All notable changes to php-guard are documented here. Format follows
 
 ### Added
 
+- **Warning when the syslog channel cannot deliver.**  `openlog()` and
+  `syslog()` never report failures — with `guard.log_channel=syslog|both`
+  and no syslog daemon listening on `/dev/log`, every BLOCK event was
+  silently dropped.  The first syslog emit now probes the daemon socket
+  once and emits a one-shot `E_WARNING` ("no syslog daemon is listening
+  on /dev/log; syslog events will be dropped") so the misconfiguration
+  surfaces in the PHP error log instead of disappearing.
+
+- **Secret-value redaction shows an ERE shape instead of `***`, and
+  covers `putenv()`.**  Redacted request-variable values now render as
+  a paste-able POSIX ERE fragment describing the value — `[a-z0-9]{7}`
+  for lowercase alnum, `[0-9a-f]{32}` for hex tokens, a three-segment
+  shape for JWTs, `[A-Za-z0-9_-]{N}` for base64url-style tokens and a
+  bracket expression listing the observed special characters otherwise
+  (`[A-Za-z0-9@!]{8}`) — so a whitelist rule can be written straight
+  from a BLOCK line.  The secret-word list grows by `session`,
+  `sessid`, `csrf`, `key` and `jwt` (and `preload`, for the
+  `LD_PRELOAD` chain the documentation keeps calling out).  New
+  `guard.redact_putenv` INI flag (default on) applies the same
+  redaction to `putenv()` arguments: `SECRET=abc123` logs as
+  `SECRET=[A-Za-z0-9]{6}`, matching still sees the raw argument, and
+  `guard.redact_putenv=0` logs values verbatim.  The notifier leaves
+  already-shaped values alone instead of re-masking them to `***`.
+  Covered by `tests/test_request_vars.php` (updated expectations) and
+  the new `tests/test_putenv_redact.php` (CI runs it both with the
+  default and with `guard.redact_putenv=0`).
+
+- **`imap_open()` is now hooked.**  The README listed it as an uncovered
+  execution sink: the mailbox argument reaches c-client, which passes it
+  to `rsh`/`ssh` (CVE-2018-19518), so `IMAP_OPEN($mailbox, ...)` with a
+  crafted mailbox can execute commands.  The hook is the standard
+  `guard_hook_generic` path — rules match the stringified arguments
+  (e.g. `imap_open\s+\{.*rsh=` or a plain `imap_open\s+\{` deny rule).
+  The slot installs at MINIT when the imap extension is already loaded
+  and is retried per-request otherwise (the same mechanism as
+  `mb_send_mail`, now generalized to every hook slot).  The startup
+  warning when the imap extension is present now asks for rules to cover
+  the surface instead of calling it uncovered.
+
 - **guard.c split into modules** (internal refactor, no behaviour change):
   `guard.c` keeps the module entry, INI table, hooks, `guard_check_block()`
   and request-id generation; `guard_log.c` holds escaping and the log

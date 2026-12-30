@@ -7,7 +7,7 @@ It supports PHP 7.0 through 8.7 (including the current git master).
 
 ## Features
 
-- Hooks dangerous functions: `exec`, `system`, `shell_exec`, `passthru`, `proc_open`, `popen`, `pcntl_exec`, `putenv`, `dl`, `assert`, `mail`, `mb_send_mail`, and `eval()`.
+- Hooks dangerous functions: `exec`, `system`, `shell_exec`, `passthru`, `proc_open`, `popen`, `pcntl_exec`, `putenv`, `dl`, `assert`, `mail`, `mb_send_mail`, `imap_open` (when the imap extension is loaded), and `eval()`.
 - **Log-only visibility hooks** (off by default): `guard.include_hook=1` records `include`/`require` of attacker-controlled paths (stream wrappers such as `php://filter`, `/tmp` staging) in the guard log — the log line shows *which* attacker path got executed; `guard.error_log_hook=1` records `error_log()` calls. Both never block, so they cannot take down a busy application.
 - Operating modes: `log`, `block_all` (unconditionally blocks before any regex — the only bypass-resistant mode), `block_pattern`, plus explicit `none`/`disabled`.
 - Secure directory policy system (`guard.policy_dir`) for per-path overrides (longest prefix match; loaded at MINIT with ownership checks and `O_NOFOLLOW`).
@@ -19,7 +19,8 @@ It supports PHP 7.0 through 8.7 (including the current git master).
 - Per-request log line cap (`guard.max_log_lines_per_request`, default 1000) with a single `TRUNCATED` line.
 - Log file size cap (`guard.max_log_size`, default 100 MiB); skips writes with a warning until rotated.
 - **Argument length cap** (`guard.max_arg_length`, default 64 KiB) — bounds the string used for regex matching and logging; in blocking modes an oversize capture is blocked with the synthetic rule `(oversize_args)` (fail-closed), and logged captures are truncated with an explicit ` ...[guard:TRUNCATED]` marker.
-- **`guard.log_request_vars=1`**: BLOCK lines capture `$_GET`/`$_POST`/`$_COOKIE` (the exploit payload usually lives there) with secret-looking keys redacted to `***` and the field bounded by `guard.max_arg_length`. Paid only when a block fires.
+- **`guard.log_request_vars=1`**: BLOCK lines capture `$_GET`/`$_POST`/`$_COOKIE` (the exploit payload usually lives there) with secret-looking keys redacted to an **ERE shape of the value** (e.g. `password=[a-z0-9]{7}`, `[0-9a-f]{32}` for hex tokens, a full three-segment shape for JWTs) — paste it straight into a whitelist rule — and the field bounded by `guard.max_arg_length`. Paid only when a block fires.
+- **`guard.redact_putenv=1` (default)**: `putenv()` arguments carry secrets too (`LD_PRELOAD`, SMTP passwords, API keys handed to child processes). When the variable name looks secret, the logged value is replaced by the same ERE shape (`SECRET=[A-Za-z0-9]{24}`); matching still sees the raw argument, so rules are unaffected. Set `guard.redact_putenv=0` to log values verbatim.
 - CLI context in logs: `[cli:user=…,script=…,parent=…]` for `cli`/`phpdbg` SAPIs (with `guard.backtrace=1` or `guard.backtrace_log=1`).
 - **`guard.backtrace_log=1`**: frame list on every logged line, not only BLOCK — the hunting mode for the default `mode=log` deployment, where the include chain that led to a webshell call matters most. Timestamps are ISO-8601 UTC with millisecond precision for unambiguous correlation with access logs/journald.
 - `guard_reload()` gated behind `guard.allow_runtime_reload` (default `0`).
@@ -69,7 +70,7 @@ Recommended posture:
 5. Leave `guard.allow_runtime_reload=0`.
 6. Treat rules files, whitelist, and `policy.d` as trusted computing base (not writable by the PHP worker).
 
-Known uncovered execution sinks include `error_log()`, `imap_open()`, `FFI` (when `ffi.enable=true`), and `include`/`require` of attacker-controlled files. `mail()` and `mb_send_mail()` are hooked (5th-parameter sendmail argument injection and the `putenv()`/`LD_PRELOAD` chain). See the full documentation for details.
+Known uncovered execution sinks include `FFI` (when `ffi.enable=true`) and `include`/`require` of attacker-controlled files (visibility-only via `guard.include_hook`). `mail()` and `mb_send_mail()` are hooked (5th-parameter sendmail argument injection and the `putenv()`/`LD_PRELOAD` chain), and `imap_open()` is hooked too — its mailbox string is a known c-client RCE vector (CVE-2018-19518). See the full documentation for details.
 
 ## Rule grammar (rules.conf / whitelist.conf)
 

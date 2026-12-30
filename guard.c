@@ -87,6 +87,7 @@ PHP_GINIT_FUNCTION(guard)
     guard_globals->include_hook     = 0;
     guard_globals->error_log_hook = 0;
     guard_globals->log_request_vars = 0;
+    guard_globals->redact_putenv = 1;      /* fail-safe: redact by default */
     guard_globals->log_channel      = 0;    /* GUARD_LOG_CHANNEL_FILE */
     guard_globals->log_lines_this_request = 0;
     guard_globals->log_limit_reached = 0;
@@ -167,12 +168,21 @@ PHP_INI_BEGIN()
                       error_log_hook, zend_guard_globals, guard_globals)
     /* Capture $_GET/$_POST/$_COOKIE on BLOCK lines (the exploit payload
      * usually lives there: ?cmd=..., POST body of a webshell request).
-     * Secret-looking keys are redacted to "***"; the whole field is
-     * bounded by guard.max_arg_length.  BLOCK lines only: the cost is
-     * paid exactly when the forensic content matters. */
+     * Secret-looking keys are redacted to an ERE shape of their value
+     * (e.g. [0-9a-f]{32}) so a whitelist rule can be written straight
+     * from the log line; the whole field is bounded by
+     * guard.max_arg_length.  BLOCK lines only: the cost is paid exactly
+     * when the forensic content matters. */
     STD_PHP_INI_ENTRY("guard.log_request_vars", "0",
                       PHP_INI_SYSTEM, OnUpdateBool,
                       log_request_vars, zend_guard_globals, guard_globals)
+    /* Redact the VALUE of secret-looking names in putenv() arguments on
+     * log lines ("SECRET=abc" -> "SECRET=[A-Za-z0-9]{3}") with the same
+     * shape scheme.  Default on (fail-safe): putenv carries LD_PRELOAD,
+     * SMTP passwords and API keys handed to child processes. */
+    STD_PHP_INI_ENTRY("guard.redact_putenv", "1",
+                      PHP_INI_SYSTEM, OnUpdateBool,
+                      redact_putenv, zend_guard_globals, guard_globals)
     /* Where guard lines go: "file" (default, unchanged), "syslog"
      * (BLOCK events only, via openlog("php-guard", LOG_PID, LOG_AUTH) —
      * lands in journald/auth.log where existing infra sees them), or
@@ -481,7 +491,8 @@ typedef void (*zif_handler)(INTERNAL_FUNCTION_PARAMETERS);
 #define GUARD_HOOK_MAIL          10
 #define GUARD_HOOK_MB_SEND_MAIL  11
 #define GUARD_HOOK_ERROR_LOG     12
-#define GUARD_HOOK_COUNT         13
+#define GUARD_HOOK_IMAP_OPEN     13
+#define GUARD_HOOK_COUNT         14
 
 static zif_handler  orig_handlers[GUARD_HOOK_COUNT];
 static const char  *hooked_names[GUARD_HOOK_COUNT];
@@ -1012,6 +1023,25 @@ DEFINE_HOOK(dl,           GUARD_HOOK_DL)
 DEFINE_HOOK(assert,       GUARD_HOOK_ASSERT)
 DEFINE_HOOK(mail,         GUARD_HOOK_MAIL)
 DEFINE_HOOK(mb_send_mail, GUARD_HOOK_MB_SEND_MAIL)
+/* imap_open() exists only when the imap extension is loaded; like
+ * mb_send_mail() it may register after guard, so RINIT retries its slot
+ * until the function appears.  The mailbox argument is the RCE vector
+ * (CVE-2018-19518: c-client passes it to rsh/ssh), so the stringified
+ * argument is what rules match on. */
+DEFINE_HOOK(imap_open, GUARD_HOOK_IMAP_OPEN)
+
+/* Shared hook table (MINIT installs, RINIT retries late-loading slots,
+ * MSHUTDOWN restores). */
+static const char *const guard_hook_names[GUARD_HOOK_COUNT] = {
+    "exec","system","shell_exec","passthru","proc_open",
+    "popen","pcntl_exec","putenv","dl","assert","mail","mb_send_mail",
+    "error_log","imap_open"
+};
+static zif_handler guard_hook_fns[GUARD_HOOK_COUNT] = {
+    hook_exec, hook_system, hook_shell_exec, hook_passthru, hook_proc_open,
+    hook_popen, hook_pcntl_exec, hook_putenv, hook_dl, hook_assert,
+    hook_mail, hook_mb_send_mail, hook_error_log, hook_imap_open
+};
 
 /* Hook one internal function by name. Returns 1 when the hook was
  * installed, 0 when the function is absent (e.g. mb_send_mail before the
@@ -1305,13 +1335,16 @@ static void guard_check_uncovered_sinks(void)
         }
     }
 
-    /* imap_open() is a known RCE vector (CVE-2018-19518). It is not in
-     * the hook table; this warning is the only runtime signal. */
+    /* imap_open() is a known RCE vector (CVE-2018-19518): the mailbox
+     * string reaches c-client, which may invoke rsh/ssh on it.  It is
+     * hooked since the last release, so rules can match the mailbox
+     * argument; warn so deployments know the surface exists and should
+     * be covered by rules or directory policy. */
     if (zend_hash_str_exists(&module_registry, "imap", sizeof("imap") - 1)) {
         php_error_docref(NULL, E_WARNING,
-            "guard: imap extension is loaded; imap_open() is a known RCE "
-            "vector. Ensure that applications validate the "
-            "mailbox parameter.");
+            "guard: imap extension is loaded; imap_open() is hooked but its "
+            "mailbox argument is a known RCE vector (CVE-2018-19518). Ensure "
+            "rules cover it.");
     }
 
     /* mailparse() itself is a parser, but any mail-parsing extension that
@@ -1369,21 +1402,11 @@ PHP_MINIT_FUNCTION(guard)
     guard_load_rules();
     guard_load_dir_policies(GUARD_G(policy_dir));
 
-    const char *names[GUARD_HOOK_COUNT] = {
-        "exec","system","shell_exec","passthru","proc_open",
-        "popen","pcntl_exec","putenv","dl","assert","mail","mb_send_mail",
-        "error_log"
-    };
-    zif_handler hooks[GUARD_HOOK_COUNT] = {
-        hook_exec, hook_system, hook_shell_exec, hook_passthru, hook_proc_open,
-        hook_popen, hook_pcntl_exec, hook_putenv, hook_dl, hook_assert,
-        hook_mail, hook_mb_send_mail, hook_error_log
-    };
     for (int i = 0; i < GUARD_HOOK_COUNT; i++) {
-        /* mail() is core and always present.  mb_send_mail() may not be
-         * registered yet when the mbstring module is loaded after guard:
-         * the RINIT below retries the hook until it succeeds. */
-        guard_hook_function(names[i], hooks[i], i);
+        /* mail() is core and always present.  mb_send_mail() (mbstring)
+         * and imap_open() (imap) may not be registered yet when their
+         * module is loaded after guard: RINIT retries those slots. */
+        guard_hook_function(guard_hook_names[i], guard_hook_fns[i], i);
     }
 
     orig_compile_string = zend_compile_string;
@@ -1396,14 +1419,10 @@ PHP_MINIT_FUNCTION(guard)
 
 PHP_MSHUTDOWN_FUNCTION(guard)
 {
-    const char *names[GUARD_HOOK_COUNT] = {
-        "exec","system","shell_exec","passthru","proc_open",
-        "popen","pcntl_exec","putenv","dl","assert","mail","mb_send_mail",
-        "error_log"
-    };
     for (int i = 0; i < GUARD_HOOK_COUNT; i++) {
         zend_function *func = zend_hash_str_find_ptr(
-            CG(function_table), names[i], strlen(names[i]));
+            CG(function_table), guard_hook_names[i],
+            strlen(guard_hook_names[i]));
         if (func && func->type == ZEND_INTERNAL_FUNCTION && orig_handlers[i])
             func->internal_function.handler = orig_handlers[i];
     }
@@ -1474,17 +1493,20 @@ PHP_RINIT_FUNCTION(guard)
         guard_load_rules();
     }
 
-    /* mb_send_mail() is registered by the mbstring module, which may be
-     * loaded after guard.  Retry the hook on every request until the
-     * function exists; orig_handlers[GUARD_HOOK_MB_SEND_MAIL] doubles as
-     * the "already hooked" flag. */
-    if (!orig_handlers[GUARD_HOOK_MB_SEND_MAIL]) {
-        GUARD_LOCK();
-        if (!orig_handlers[GUARD_HOOK_MB_SEND_MAIL]) {
-            guard_hook_function("mb_send_mail", hook_mb_send_mail,
-                                GUARD_HOOK_MB_SEND_MAIL);
+    /* mb_send_mail() (mbstring) and imap_open() (imap) are registered by
+     * their modules, which may be loaded after guard.  Retry any slot
+     * that is not hooked yet on every request until the function
+     * exists; orig_handlers[slot] doubles as the "already hooked" flag
+     * (hooks stay installed for the life of the process). */
+    for (int i = 0; i < GUARD_HOOK_COUNT; i++) {
+        if (!orig_handlers[i]) {
+            GUARD_LOCK();
+            if (!orig_handlers[i]) {
+                guard_hook_function(guard_hook_names[i], guard_hook_fns[i],
+                                    i);
+            }
+            GUARD_UNLOCK();
         }
-        GUARD_UNLOCK();
     }
     return SUCCESS;
 }

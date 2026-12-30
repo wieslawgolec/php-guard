@@ -31,6 +31,8 @@
 #include "zend_ini_scanner.h"
 #include "SAPI.h"
 #include <sys/file.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <fcntl.h>
@@ -207,6 +209,7 @@ ZEND_BEGIN_MODULE_GLOBALS(guard)
     zend_bool    include_hook;    /* log-only visibility for include/require */
     zend_bool    error_log_hook; /* log-only visibility for error_log()     */
     zend_bool    log_request_vars; /* GET/POST/COOKIE on BLOCK lines        */
+    zend_bool    redact_putenv;    /* redact secret putenv() values         */
     zend_long    log_channel;      /* file / syslog / both                  */
     zend_long    log_lines_this_request;
     zend_bool    log_limit_reached;

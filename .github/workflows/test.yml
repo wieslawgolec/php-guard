@@ -14,19 +14,20 @@ jobs:
       fail-fast: false
       matrix:
         php: ['7.0', '7.1', '7.2', '7.3', '7.4', '8.0', '8.1', '8.2', '8.3', '8.4', '8.5', '8.6', '8.7']
-        zts: [false]
-        include:
-          # ZTS coverage on a representative subset: the extension guards
-          # shared rule state with a mutex and atomics, which only really
-          # runs under a threaded SAPI build.
-          - { php: '8.1', zts: true }
-          - { php: '8.3', zts: true }
-          - { php: '8.5', zts: true }
+        zts: [false, true]
 
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
+      # phpts is setup-php's env flag for thread safety (its action.yml
+      # has no such input - a zts: input is silently ignored with an
+      # "Unexpected input(s)" warning; unix.sh read_env maps phpts/PHPTS
+      # ts|zts to the prebuilt ZTS build, nts is the default).  The ZTS
+      # rows get a threaded SAPI, so the rules lint, extension build,
+      # smoke and functional tests all run under ZTS; setup-php itself
+      # hard-fails when the installed build's extension dir is not a -zts
+      # dir.
       - name: Setup PHP
         uses: shivammathur/setup-php@v2
         with:
@@ -34,7 +35,8 @@ jobs:
           extensions: posix
           coverage: none
           tools: phpize
-          zts: ${{ matrix.zts }}
+        env:
+          phpts: ${{ matrix.zts && 'ts' || 'nts' }}
 
       - name: Install build dependencies
         run: |
@@ -99,13 +101,13 @@ jobs:
 
       - name: Verify ZTS mode matches matrix
         run: |
-          # setup-php has historically ignored zts: true for some versions;
-          # assert the built SAPI actually matches the matrix, otherwise the
-          # ZTS rows would silently pass as NTS runs.
+          # Safety net: the `php` first on PATH must match the matrix row
+          # (ZTS rows: the phpts=ts build; NTS rows: the regular build),
+          # otherwise the row would silently test the wrong SAPI.
           php -r 'exit(PHP_ZTS ? 0 : 1);' && actual=1 || actual=0
           want='${{ matrix.zts && '1' || '0' }}'
           [ "$actual" = "$want" ] || {
-            echo "::error::setup-php did not honour zts=${{ matrix.zts }} (PHP_ZTS=$actual)"
+            echo "::error::php on PATH is not the expected SAPI build (PHP_ZTS=$actual, expected $want)"
             php -i | grep -E 'Thread Safety|Zend Extension Build' || true
             exit 1
           }

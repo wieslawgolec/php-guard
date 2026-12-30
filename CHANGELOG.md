@@ -15,10 +15,12 @@ All notable changes to php-guard are documented here. Format follows
   indexing and matching. Shared types, globals and prototypes live in
   `guard_internal.h` plus one header per module. `config.m4`, `build.sh`
   and `tools/package.sh` build/copy the new sources.
-- **ZTS coverage in CI.** The test matrix gains ZTS rows for PHP 8.1,
-  8.3 and 8.5 (`setup-php` `zts:` input) and asserts after the build that
-  `PHP_ZTS` actually matches the matrix row — so a silently ignored
-  `zts: true` fails loudly instead of passing as an NTS run. Also drops
+- **ZTS coverage in CI.** The test matrix gains ZTS rows.
+  setup-php's `phpts` env flag (`phpts: ts`) selects its
+  prebuilt thread-safe build (the action.yml has no such *input* — a
+  `zts:` input is silently ignored with a warning — the flag must be set
+  via `env`), and those rows run the whole suite against the threaded
+  SAPI; a post-build `PHP_ZTS` assertion keeps the rows honest. Also drops
   the dead "Install build dependencies (container rows)" step from
   `release-packages.yml` (`matrix.container` does not exist, the step
   could never run).

@@ -167,7 +167,7 @@ jobs:
       # do. Every other branch is a fixed release, so caching is exact.
       - name: Restore cached PHP build
         if: matrix.php != '8.7'
-        uses: actions/cache@v7
+        uses: actions/cache@v6
         with:
           path: /usr/local/php/${{ matrix.php }}${{ matrix.zts && '-zts' || '' }}
           key: focal-php-${{ matrix.php }}-${{ matrix.zts && 'zts' || 'nts' }}-v1

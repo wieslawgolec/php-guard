@@ -18,7 +18,16 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
+      - name: Syntax-check all shell scripts
+        run: |
+          for f in build.sh tools/*.sh tests/*.sh packaging/install-notifier.sh; do
+            bash -n "$f"
+          done
       - name: Run make-build test
         run: bash tests/make-build.sh
       - name: Run build-helper test
         run: bash tests/build-helper.sh
+      # Offline (stubbed curl/git/make/php) checks of the PHP source
+      # builder used by the Ubuntu 20.04 CI rows.
+      - name: Run php-source helper test
+        run: bash tests/php-source-helper.sh

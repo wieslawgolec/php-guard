@@ -110,7 +110,23 @@ warned about at load time (client-controlled, full bypass).
 
 ### APT repository (recommended)
 
-Official signed packages are available for Ubuntu 22.04 (`jammy`), 24.04 (`noble`), and 26.04 (`resolute`).
+Official signed packages are available for Ubuntu 20.04 (`focal`), 22.04 (`jammy`), 24.04 (`noble`), and 26.04 (`resolute`).
+
+> **Ubuntu 20.04 (focal) note.** No apt archive publishes recent PHP for
+> focal anymore (the ondrej/sury archives stopped in June 2025, and
+> GitHub's `ubuntu-20.04` runners plus `setup-php` support ended earlier
+> that year), so the release pipeline builds **every** PHP version from
+> the official php.net sources for the focal packages — see
+> [`tools/build-php-source.sh`](tools/build-php-source.sh).  The packages
+> install `guard.so` into `/usr/lib/php/<ABI>/` (the `ZEND_MODULE_API_NO`
+> of that PHP), which is the same directory layout as the 22.04/24.04/26.04
+> packages.  A focal package pairs with:
+>
+> - `php7.4-guard` — Ubuntu's own focal `php7.4` packages, or
+> - `phpX.Y-guard` (8.0–8.7) — a PHP built with
+>   `tools/build-php-source.sh X.Y` (php ≥ 8.1 must come from source on
+>   focal; `phpX.Y-common` debs from a frozen archive also work, since the
+>   extension directory layout matches).
 
 ```bash
 sudo bash -c '
@@ -208,8 +224,9 @@ Run these checks from the repository root.
 | --- | --- | --- |
 | Change the extension or build configuration | [`guard.c`](guard.c), [`config.m4`](config.m4) | [`.github/workflows/test.yml`](.github/workflows/test.yml) |
 | Check the build helpers | [`build.sh`](build.sh), [`Makefile`](Makefile) | `bash tests/build-helper.sh`, `bash tests/make-build.sh` |
+| Check the PHP source builder (Ubuntu 20.04) | [`tools/build-php-source.sh`](tools/build-php-source.sh) | `bash tests/php-source-helper.sh` (offline, stubbed); a real build: `bash tools/build-php-source.sh 8.6` |
 | Check PHP-FPM and Apache | [Docker smoke test](tests/sapi-smoke.sh) | `bash tests/sapi-smoke.sh 8.3` (optional, requires Docker) |
-| Build an Ubuntu package | [Package script](tools/package.sh), [templates](packaging/) | On a PHP 8.3 build host, run `bash tools/package.sh --source 8.3`, then `bash tests/check-deb.sh pkg/*.deb 8.3` with exactly one DEB in `pkg/`. |
+| Build an Ubuntu package | [Package script](tools/package.sh), [templates](packaging/) | On a PHP 8.3 build host, run `bash tools/package.sh --source 8.3`, then `bash tests/check-deb.sh pkg/*.deb 8.3` with exactly one DEB in `pkg/`. On Ubuntu 20.04, first build the PHP: `bash tools/build-php-source.sh 8.3`, then package as above. |
 | Configure WeCom notifications | [Notifier](guard-notifier.py), [sample settings](notifier.env.example) | `python3 guard-notifier.py --check` validates the configuration offline. |
 
 ## Development
@@ -226,8 +243,13 @@ Run these checks from the repository root.
   a warning; set `GUARD_STRICT_FORMAT=1` to fail instead.
 - **Build and test.**  `make` builds for every detected PHP version
   (`build.sh`); the CI matrix (`.github/workflows/test.yml`) runs the
-  functional tests in `tests/` on PHP 7.0–8.7 NTS plus ZTS rows for
-  8.1/8.3/8.5.
+  functional tests in `tests/` on PHP 7.0–8.7, NTS and ZTS.  The same
+  suite runs a second time on Ubuntu 20.04 (`ubuntu:20.04` containers,
+  with every PHP built from source by `tools/build-php-source.sh`,
+  cached between runs) so the oldest supported release is covered with
+  its own gcc 9.3 / glibc 2.31 toolchain.  The functional suite itself
+  lives in `tests/functional-suite.sh` (with `tests/memory-check.sh` for
+  the valgrind pass) — one script, used by every environment.
 
 ## Support the project
 

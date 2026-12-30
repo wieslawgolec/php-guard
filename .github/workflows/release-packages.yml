@@ -37,12 +37,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install build dependencies (container rows)
+      - name: Install build dependencies
         run: |
-          apt-get update
-          apt-get install -y --no-install-recommends \
-            build-essential debhelper dh-php \
-            ca-certificates gnupg
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential ca-certificates
 
       - name: Set up PHP ${{ matrix.php }}
         uses: shivammathur/setup-php@v2
@@ -93,9 +92,112 @@ jobs:
             pkg/*.dsc
             pkg/*.tar.gz
 
+  # Ubuntu 20.04 (focal) rows.  GitHub's ubuntu-20.04 hosted runner image
+  # is retired and setup-php dropped focal support in v2.33.0, so these
+  # rows run in an ubuntu:20.04 container.  PHP comes from source builds
+  # (tools/build-php-source.sh — php.net release tarballs, git master for
+  # 8.7) because the ondrej/sury apt archives stopped publishing for
+  # focal; the source build uses the upstream ABI extension directory
+  # (/usr/lib/php/<ZEND_MODULE_API_NO>), matching what a focal PHP from
+  # the Ubuntu archive (php7.4) or a php.net source build reports.  The
+  # NTS cache key is shared with the test workflow's focal rows (same
+  # recipe, same prefix), so a PHP built for the tests is reused here and
+  # vice versa.  Bump the -vN suffix when the build recipe changes.
+  build-debs-focal:
+    name: package (PHP ${{ matrix.php }} on ubuntu-20.04)
+    runs-on: ubuntu-latest
+    container: ubuntu:20.04
+    strategy:
+      fail-fast: false
+      matrix:
+        php:
+          - '7.0'
+          - '7.1'
+          - '7.2'
+          - '7.3'
+          - '7.4'
+          - '8.0'
+          - '8.1'
+          - '8.2'
+          - '8.3'
+          - '8.4'
+          - '8.5'
+          - '8.6'
+          - '8.7'
+
+    steps:
+      - name: Install CI dependencies (container)
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git python3 \
+            build-essential autoconf bison pkg-config
+
+      - uses: actions/checkout@v7
+
+      # As in the test workflow: 8.7 tracks git master, so its rows are not
+      # cached (a restored prefix would pin an old snapshot); every other
+      # branch is a fixed release and caching is exact.
+      - name: Restore cached PHP build
+        if: matrix.php != '8.7'
+        uses: actions/cache@v7
+        with:
+          path: /usr/local/php/${{ matrix.php }}
+          key: focal-php-${{ matrix.php }}-nts-v1
+
+      - name: Build PHP ${{ matrix.php }} from source
+        run: bash tools/build-php-source.sh ${{ matrix.php }}
+
+      - name: Put PHP on PATH
+        run: |
+          echo "/usr/local/php/${{ matrix.php }}/bin" >> "$GITHUB_PATH"
+
+      - name: Ensure php-common tools are present
+        run: |
+          # phpquery (from php-common) is used by the maintainer scripts
+          # at install time on the target machine; the focal archive copy
+          # provides it, mirroring what setup-php guarantees on the
+          # hosted rows.
+          if ! command -v phpquery >/dev/null 2>&1; then
+            apt-get install -y --no-install-recommends php-common
+          fi
+
+      - name: Build and package
+        env:
+          VERSION: ${{ github.event.release.tag_name }}
+          UBUNTU_RELEASE: '20.04'
+        run: |
+          make clean
+          bash tools/package.sh --source ${{ matrix.php }}
+          ls -l pkg/
+
+      - name: Verify built .deb package
+        run: bash tests/check-deb.sh pkg/*.deb "${{ matrix.php }}"
+
+      - name: Verify source tarball rebuild
+        shell: bash
+        env:
+          VERSION: ${{ github.event.release.tag_name }}
+          UBUNTU_RELEASE: '20.04'
+        run: |
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          tar -xzf pkg/*.tar.gz -C "$tmp"
+          bash "$tmp/tools/package.sh" "${{ matrix.php }}"
+          bash tests/check-deb.sh "$tmp"/pkg/*.deb "${{ matrix.php }}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: packages-php${{ matrix.php }}-ubuntu-20.04
+          path: |
+            pkg/*.deb
+            pkg/*.dsc
+            pkg/*.tar.gz
+
   release:
     name: Attach package files to GitHub release
-    needs: build-debs
+    needs: [build-debs, build-debs-focal]
     runs-on: ubuntu-latest
     permissions:
       contents: write

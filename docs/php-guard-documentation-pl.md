@@ -97,7 +97,16 @@ Rozszerzenie jest regularnie testowane na PHP 8.6 (GA) oraz 8.7 z git master. Ma
 - **URL:** https://wieslawgolec.github.io/php-guard-apt
 - **Klucz:** https://wieslawgolec.github.io/php-guard-apt/KEY.gpg
 - **Nazwa paczki:** `phpX.Y-guard` (np. `php8.6-guard`) — zapewnia wirtualną `php-guard`
-- Wspierane Ubuntu: 22.04 (`jammy`), 24.04 (`noble`), 26.04 (`resolute`)
+- Wspierane Ubuntu: 20.04 (`focal`), 22.04 (`jammy`), 24.04 (`noble`), 26.04 (`resolute`)
+
+> **Ubuntu 20.04 (focal):** żadne archiwum apt nie publikuje już
+> nowoczesnego PHP dla focal (archiwa ondrej/sury zakończyły publikacje
+> w czerwcu 2025), więc paczki dla focal budowane są ze źródeł php.net
+> skryptem `tools/build-php-source.sh` z repozytorium php-guard. Paczka
+> nadal instaluje `guard.so` w tym samym katalogu
+> `/usr/lib/php/<ABI>/` co na pozostałych wydaniach, więc współpracuje z
+> focalowym `php7.4` z archiwum Ubuntu oraz z każdym PHP zbudowanym ze
+> źródeł — szczegóły w [APT-INSTALL.md](APT-INSTALL.md).
 
 Paczki generowane przez `tools/package.sh` (jedna paczka binarna na wersję PHP). Brak `php-guard-common`.
 

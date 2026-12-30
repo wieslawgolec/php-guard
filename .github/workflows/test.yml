@@ -9,6 +9,7 @@ on:
 
 jobs:
   test:
+    name: ubuntu-latest (PHP ${{ matrix.php }}, ${{ matrix.zts && 'ZTS' || 'NTS' }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -90,7 +91,7 @@ jobs:
             fwrite(STDOUT, "OK: $rules rules checked, $bad problems\n");
             exit($bad ? 1 : 0);
           '
-          
+
       - name: Build extension
         run: |
           phpize
@@ -111,547 +112,149 @@ jobs:
             exit 1
           }
 
-      - name: PHP tests syntax check (all versions)
+      # Syntax check of the test scripts, smoke test, then every
+      # functional test (split per mode with a per-test result line) —
+      # see tests/functional-suite.sh.  gdb backtraces are printed for
+      # crashing tests.
+      - name: Functional test suite
+        run: bash tests/functional-suite.sh "$PWD/modules/guard.so"
+
+      - name: Notifier unit tests
+        run: python3 tests/test_notifier_unit.py
+
+      # valgrind leak check: only definite/indirect leaks whose backtrace
+      # contains a guard_*/hook_* frame fail the run — see
+      # tests/memory-check.sh.
+      - name: Memory check (valgrind, guard-only leaks)
+        run: bash tests/memory-check.sh "$PWD/modules/guard.so"
+
+  # Ubuntu 20.04 (focal) rows.  GitHub's ubuntu-20.04 hosted runner image
+  # is retired and setup-php dropped focal support in v2.33.0, so these
+  # rows run in an ubuntu:20.04 container with PHP built from source by
+  # tools/build-php-source.sh (php.net release tarballs; git master for
+  # 8.7) — the same matrix as the hosted job, on focal's toolchain
+  # (gcc 9.3, glibc 2.31).  The built PHP install tree under
+  # /usr/local/php/<ver>[-zts] is cached, so warm rows skip the ~10
+  # minute source build (tools/build-php-source.sh is idempotent and
+  # re-validates a restored cache before using it).  Bump the -vN suffix
+  # in the cache key when the build recipe in tools/build-php-source.sh
+  # changes.
+  test-focal:
+    name: ubuntu-20.04 (PHP ${{ matrix.php }}, ${{ matrix.zts && 'ZTS' || 'NTS' }})
+    runs-on: ubuntu-latest
+    container: ubuntu:20.04
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['7.0', '7.1', '7.2', '7.3', '7.4', '8.0', '8.1', '8.2', '8.3', '8.4', '8.5', '8.6', '8.7']
+        zts: [false, true]
+
+    steps:
+      - name: Install CI dependencies (container)
         run: |
-          set -e
-          for f in tests/*.php; do
-            php -l "$f"
-          done
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git python3 \
+            build-essential autoconf bison pkg-config \
+            gdb valgrind
 
-      - name: Smoke test (with gdb backtrace on crash)
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # The 8.7 rows are excluded from the cache on purpose: 8.7 is "current
+      # git master", and a restored prefix would pin whatever snapshot was
+      # built last time instead of tracking master like the setup-php rows
+      # do. Every other branch is a fixed release, so caching is exact.
+      - name: Restore cached PHP build
+        if: matrix.php != '8.7'
+        uses: actions/cache@v7
+        with:
+          path: /usr/local/php/${{ matrix.php }}${{ matrix.zts && '-zts' || '' }}
+          key: focal-php-${{ matrix.php }}-${{ matrix.zts && 'zts' || 'nts' }}-v1
+
+      - name: Build PHP ${{ matrix.php }} from source
+        run: bash tools/build-php-source.sh ${{ matrix.php }} ${{ matrix.zts && '--zts' || '' }}
+
+      - name: Put PHP on PATH
         run: |
-          set +e
+          echo "/usr/local/php/${{ matrix.php }}${{ matrix.zts && '-zts' || '' }}/bin" >> "$GITHUB_PATH"
 
-          run_with_gdb() {
-            local label="$1"; shift
-            echo "::group::Smoke test: $label"
-            "$@" 2>&1 | tee /tmp/smoke.log
-            local code=${PIPESTATUS[0]}
-            echo "--- exit code: $code ---"
-            echo "::endgroup::"
+      - name: Lint default rules file
+        run: |
+          set -euo pipefail
+          FILE=packaging/rules.conf
+          test -f "$FILE"
 
-            if [ "$code" -ne 0 ]; then
-              echo "::group::gdb backtrace: $label (exit=$code)"
-              USE_ZEND_ALLOC=0 ZEND_DONT_UNLOAD_MODULES=1 \
-                gdb --batch \
-                  -ex "set pagination off" \
-                  -ex "set print frame-arguments all" \
-                  -ex "run" -ex "bt full" -ex "info registers" \
-                  -ex "x/16i \$pc" -ex "quit" \
-                  --args "$@" 2>&1 || true
-              echo "::endgroup::"
-            fi
-            return "$code"
+          echo "Linting $FILE: $(wc -l < "$FILE") lines, $(wc -c < "$FILE") bytes"
+
+          if grep -q $'\r' "$FILE"; then
+            echo "::warning::$FILE contains CR bytes (CRLF line endings)"
+          fi
+
+          # Reject CR bytes mid-line (would corrupt a pattern).
+          if LC_ALL=C grep -qP '\r(?!\n)' "$FILE" 2>/dev/null; then
+            echo "::error::$FILE has CR bytes mid-line"
+            LC_ALL=C grep -nP '\r(?!\n)' "$FILE" | head -10 || true
+            exit 1
+          fi
+
+          # Reject non-printable control chars other than TAB/LF/CR.
+          if LC_ALL=C grep -qP '[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]' "$FILE" 2>/dev/null; then
+            echo "::error::$FILE has non-printable control characters"
+            LC_ALL=C grep -nP '[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]' "$FILE" | head -10 || true
+            exit 1
+          fi
+
+          # Every non-comment, non-whitespace-only line must have a separator
+          # followed by a non-empty pattern.
+          php -r '
+            $f = "packaging/rules.conf";
+            $lines = file($f);
+            if ($lines === false) { fwrite(STDERR, "Cannot read $f\n"); exit(2); }
+            $bad = 0; $rules = 0;
+            foreach ($lines as $n => $raw) {
+              $line = rtrim($raw, "\r\n");
+              if (trim($line) === "" || $line[0] === "#") continue;
+              $rules++;
+              if (!preg_match("/^(\S+)[\t ]+(.+)$/", $line, $m)) {
+                fwrite(STDERR, "line ".($n+1).": no separator or empty pattern: "
+                      . var_export($line, true)."\n");
+                $bad++;
+              }
+            }
+            if ($rules === 0) { fwrite(STDERR, "no rules found in $f\n"); exit(1); }
+            fwrite(STDOUT, "OK: $rules rules checked, $bad problems\n");
+            exit($bad ? 1 : 0);
+          '
+
+      - name: Build extension
+        run: |
+          phpize
+          ./configure --enable-guard
+          make -j"$(nproc)"
+          test -f modules/guard.so
+
+      - name: Verify ZTS mode matches matrix
+        run: |
+          # Safety net: the `php` first on PATH must match the matrix row
+          # (ZTS rows: --enable-zts build; NTS rows: the regular build),
+          # otherwise the row would silently test the wrong SAPI.
+          php -r 'exit(PHP_ZTS ? 0 : 1);' && actual=1 || actual=0
+          want='${{ matrix.zts && '1' || '0' }}'
+          [ "$actual" = "$want" ] || {
+            echo "::error::php on PATH is not the expected SAPI build (PHP_ZTS=$actual, expected $want)"
+            php -i | grep -E 'Thread Safety|Zend Extension Build' || true
+            exit 1
           }
 
-          run_with_gdb "php -m" \
-            php -d extension=./modules/guard.so -m
-          RC_M=$?
-
-          run_with_gdb "php -r function_exists" \
-            php -d extension=./modules/guard.so \
-                -r 'var_dump(function_exists("guard_reload"));'
-          RC_R=$?
-
-          [ "$RC_M" -eq 0 ] && [ "$RC_R" -eq 0 ]
-
-      - name: Functional tests (split per mode, gdb on crash)
-        run: |
-          set +e
-
-          run_with_gdb() {
-            local label="$1"; shift
-            echo "::group::$label"
-            "$@" 2>&1 | tee /tmp/smoke.log
-            local code=${PIPESTATUS[0]}
-            echo "--- exit code: $code ---"
-            echo "::endgroup::"
-            if [ "$code" -ne 0 ] && [ "$code" -ge 128 ]; then
-              echo "::group::gdb backtrace: $label (exit=$code)"
-              USE_ZEND_ALLOC=0 ZEND_DONT_UNLOAD_MODULES=1 \
-                gdb --batch \
-                  -ex "set pagination off" \
-                  -ex "set print frame-arguments all" \
-                  -ex "run" -ex "bt full" -ex "info registers" \
-                  -ex "x/16i \$pc" -ex "quit" \
-                  --args "$@" 2>&1 || true
-              echo "::endgroup::"
-            fi
-            return "$code"
-          }
-
-          EXT="-d extension=./modules/guard.so"
-          UID_=$(id -u)
-          GID_=$(id -g)
-          OWN="-d guard.policy_owner=$UID_ -d guard.policy_group=$GID_"
-          OWN_SKIP="-d guard.policy_owner=* -d guard.policy_group=*"
-
-          # ---- LOG mode ----
-          run_with_gdb "LOG mode" \
-            php $EXT -d guard.mode=log \
-                -d guard.log_file=/tmp/php-guard-log.log \
-                tests/test_log_mode.php
-          RC_LOG=$?
-
-          # ---- LOG mode hit classification (whitelist / rule / none) ----
-          : > /tmp/php-guard-rules-loghit.txt
-          : > /tmp/php-guard-whitelist-loghit.txt
-
-          run_with_gdb "LOG mode hit classification" \
-            php $EXT -d guard.mode=log \
-                $OWN \
-                -d guard.allow_runtime_reload=1 \
-                -d guard.rules_file=/tmp/php-guard-rules-loghit.txt \
-                -d guard.whitelist_file=/tmp/php-guard-whitelist-loghit.txt \
-                -d guard.log_file=/tmp/php-guard-loghit.log \
-                tests/test_log_hit_classification.php
-          RC_LOGHIT=$?
-
-          # ---- BLOCK_ALL ----
-          run_with_gdb "BLOCK_ALL mode" \
-            php $EXT -d guard.mode=block_all \
-                -d guard.log_file=/tmp/php-guard-block-all.log \
-                tests/test_block_all.php
-          RC_BA=$?
-
-          # ---- BLOCK_PATTERN (rules + whitelist written by the test) ----
-          : > /tmp/php-guard-rules-pattern.txt
-          : > /tmp/php-guard-whitelist-pattern.txt
-
-          run_with_gdb "BLOCK_PATTERN mode" \
-            php $EXT -d guard.mode=block_pattern \
-                $OWN \
-                -d guard.allow_runtime_reload=1 \
-                -d guard.rules_file=/tmp/php-guard-rules-pattern.txt \
-                -d guard.whitelist_file=/tmp/php-guard-whitelist-pattern.txt \
-                -d guard.log_file=/tmp/php-guard-block-pattern.log \
-                tests/test_block_pattern.php
-          RC_BP=$?
-
-          # ---- empty_rules_action default (block) ----
-          : > /tmp/php-guard-rules-empty.txt
-
-          run_with_gdb "empty_rules_action default = block" \
-            php $EXT -d guard.mode=block_pattern \
-                $OWN \
-                -d guard.allow_runtime_reload=1 \
-                -d guard.rules_file=/tmp/php-guard-rules-empty.txt \
-                -d guard.log_file=/tmp/php-guard-empty.log \
-                tests/test_empty_rules_block.php
-          RC_EMPTY=$?
-
-          # ---- Policy directory (drop-in, owner/group checks) ----
-          run_with_gdb "Policy directory" \
-            env GUARD_TEST_CHILD_GDB=1 \
-            php $EXT -d guard.mode=log \
-                -d guard.log_file=/tmp/php-guard-policy.log \
-                -d guard.rules_file= \
-                tests/test_policy.php
-          RC_POL=$?
-
-          # ---- Reload behaviour ----
-          : > /tmp/php-guard-rules-reload.txt
-
-          run_with_gdb "Reload behaviour" \
-            php $EXT -d guard.mode=block_pattern \
-                $OWN \
-                -d guard.rules_file=/tmp/php-guard-rules-reload.txt \
-                -d guard.log_file=/tmp/php-guard-reload.log \
-                -d guard.allow_runtime_reload=1 \
-                -d guard.empty_rules_action=allow \
-                tests/test_reload.php
-          RC_RL=$?
-
-          # ---- NONE mode ----
-          run_with_gdb "NONE mode" \
-            php $EXT -d guard.mode=none \
-                -d guard.log_file=/tmp/php-guard-none.log \
-                tests/test_none_mode.php
-          RC_NONE=$?
-
-          # ---- DISABLED mode ----
-          run_with_gdb "DISABLED mode" \
-            php $EXT -d guard.mode=disabled \
-                -d guard.log_file=/tmp/php-guard-disabled.log \
-                tests/test_disabled_mode.php
-          RC_DIS=$?
-
-          # ---- Symlink rules file refused ----
-          : > /tmp/php-guard-rules-symlink.txt
-
-          run_with_gdb "Rules symlink refused" \
-            php $EXT -d guard.mode=block_pattern \
-                $OWN_SKIP \
-                -d guard.allow_runtime_reload=1 \
-                -d guard.empty_rules_action=block \
-                -d guard.rules_file=/tmp/php-guard-rules-symlink.txt \
-                -d guard.log_file=/tmp/php-guard-symlink.log \
-                tests/test_rules_symlink.php
-          RC_SYM=$?
-
-          # ---- Log escaping ($_SERVER values) ----
-          : > /tmp/php-guard-rules-logesc.txt
-
-          run_with_gdb "Log escaping" \
-            php $EXT -d guard.mode=block_pattern \
-                $OWN \
-                -d guard.allow_runtime_reload=1 \
-                -d guard.rules_file=/tmp/php-guard-rules-logesc.txt \
-                -d guard.log_file=/tmp/php-guard-logesc.log \
-                tests/test_log_escape.php
-          RC_ESC=$?
-
-          # ---- Hardened default rules (shipped packaging/rules.conf) ----
-          run_with_gdb "Default rules hardening" \
-            php $EXT -d guard.mode=block_pattern \
-                $OWN \
-                -d "guard.rules_file=$PWD/packaging/rules.conf" \
-                -d guard.log_file=/tmp/php-guard-defrules.log \
-                tests/test_default_rules.php
-          RC_DEF=$?
-
-          # ---- Rules ownership ----
-          OWNER_FILE=/tmp/php-guard-owner-rules.txt
-          printf 'exec\t.*\n' > "$OWNER_FILE"
-          chmod 0644 "$OWNER_FILE"
-
-          # Matching owner: file owned by runner, guard expects runner uid.
-          # exec("echo x") matches ".*" → exception says 'blocked by rule .*'.
-          run_with_gdb "Rules ownership (matching owner)" \
-            env GUARD_OWNER_TEST_EXPECT=allowed \
-            php $EXT -d guard.mode=block_pattern \
-                -d guard.policy_owner=$UID_ -d guard.policy_group=$GID_ \
-                -d guard.rules_file="$OWNER_FILE" \
-                -d guard.log_file=/tmp/php-guard-owner-match.log \
-                tests/test_rules_ownership.php
-          RC_OWNM=$?
-
-          # Wrong owner: chown file to nobody, guard still expects runner uid.
-          # Rules refused → 0 rules → (no_rules) fallback → same exception
-          # path, different rule name.
-          sudo chown 65534:65534 "$OWNER_FILE"
-          run_with_gdb "Rules ownership (wrong owner)" \
-            env GUARD_OWNER_TEST_EXPECT=blocked \
-            php $EXT -d guard.mode=block_pattern \
-                -d guard.policy_owner=$UID_ -d guard.policy_group=$GID_ \
-                -d guard.rules_file="$OWNER_FILE" \
-                -d guard.log_file=/tmp/php-guard-owner-wrong.log \
-                tests/test_rules_ownership.php
-          RC_OWNW=$?
-          
-          # ---- Allowlist invariant (block_all + whitelist) ----
-          : > /tmp/php-guard-rules-allowlist-wl.txt
-
-          run_with_gdb "Allowlist invariant" \
-            php $EXT -d guard.mode=block_all \
-                $OWN \
-                -d guard.allow_runtime_reload=1 \
-                -d guard.rules_file= \
-                -d guard.whitelist_file=/tmp/php-guard-rules-allowlist-wl.txt \
-                -d guard.log_file=/tmp/php-guard-allowlist.log \
-                tests/test_allowlist_invariant.php
-          RC_ALLOW=$?
-
-          # ---- block_pattern known-bypass documentation ----
-          : > /tmp/php-guard-rules-bypass.txt
-
-          run_with_gdb "block_pattern bypass documentation" \
-            php $EXT -d guard.mode=block_pattern \
-                $OWN \
-                -d guard.allow_runtime_reload=1 \
-                -d guard.rules_file=/tmp/php-guard-rules-bypass.txt \
-                -d guard.log_file=/tmp/php-guard-bypass.log \
-                tests/test_block_pattern_bypass.php
-          RC_BYPASS=$?
-
-          # ---- guard_list field matching (in-process + php -S headers) ----
-          : > /tmp/php-guard-rules-fields.txt
-          : > /tmp/php-guard-whitelist-fields.txt
-
-          run_with_gdb "guard_list field matching" \
-            php $EXT -d guard.mode=block_pattern \
-                $OWN \
-                -d guard.allow_runtime_reload=1 \
-                -d guard.empty_rules_action=block \
-                -d guard.rules_file=/tmp/php-guard-rules-fields.txt \
-                -d guard.whitelist_file=/tmp/php-guard-whitelist-fields.txt \
-                -d guard.log_file=/tmp/php-guard-fields.log \
-                tests/test_guard_list_fields.php
-          RC_FIELDS=$?
-
-          # ---- dir-policy mode reset (two sequential requests, php -S) ----
-          run_with_gdb "Dir policy mode reset" \
-            php $EXT -d guard.mode=log \
-                -d guard.rules_file= \
-                -d guard.log_file=/tmp/php-guard-mode-reset.log \
-                tests/test_policy_mode_reset.php
-          RC_MRESET=$?
-
-          # ---- proc_open()/pcntl_exec() env-map keys visible to rules ----
-          : > /tmp/php-guard-rules-env.txt
-          : > /tmp/php-guard-whitelist-env.txt
-
-          run_with_gdb "proc_open env maps" \
-            php $EXT -d guard.mode=block_pattern \
-                $OWN \
-                -d guard.allow_runtime_reload=1 \
-                -d guard.rules_file=/tmp/php-guard-rules-env.txt \
-                -d guard.whitelist_file=/tmp/php-guard-whitelist-env.txt \
-                -d guard.log_file=/tmp/php-guard-env.log \
-                tests/test_proc_open_env.php
-          RC_PENV=$?
-
-          # ---- mail() / mb_send_mail() hooks (mb part SKIPs w/o mbstring) ----
-          : > /tmp/php-guard-rules-mail.txt
-          : > /tmp/php-guard-whitelist-mail.txt
-
-          # sendmail_path=/bin/true: the allowed mail() calls really
-          # execute, and the default /usr/sbin/sendmail is absent on
-          # runners — /bin/true keeps them silent.
-          run_with_gdb "mail hooks" \
-            php $EXT -d guard.mode=block_pattern \
-                $OWN \
-                -d guard.allow_runtime_reload=1 \
-                -d guard.rules_file=/tmp/php-guard-rules-mail.txt \
-                -d guard.whitelist_file=/tmp/php-guard-whitelist-mail.txt \
-                -d guard.log_file=/tmp/php-guard-mail.log \
-                -d sendmail_path=/bin/true \
-                tests/test_mail_hooks.php
-          RC_MAIL=$?
-
-          # ---- imap_open() hook (SKIPs without the imap extension) ----
-          # Add `imap` to the setup-php `extensions:` list above to make
-          # this step exercise the real hook; without imap it SKIPs.
-          : > /tmp/php-guard-rules-imap.txt
-          : > /tmp/php-guard-whitelist-imap.txt
-
-          run_with_gdb "imap_open hook" \
-            php $EXT -d guard.mode=block_pattern \
-                $OWN \
-                -d guard.allow_runtime_reload=1 \
-                -d guard.rules_file=/tmp/php-guard-rules-imap.txt \
-                -d guard.whitelist_file=/tmp/php-guard-whitelist-imap.txt \
-                -d guard.log_file=/tmp/php-guard-imap.log \
-                tests/test_imap_open.php
-          RC_IMAP=$?
-
-          # ---- log-only include/require + error_log visibility hooks ----
-          : > /tmp/php-guard-rules-inc.txt
-          : > /tmp/php-guard-whitelist-inc.txt
-
-          run_with_gdb "include/error_log visibility hooks" \
-            php $EXT -d guard.mode=log \
-                $OWN \
-                -d guard.include_hook=1 \
-                -d guard.error_log_hook=1 \
-                -d guard.allow_runtime_reload=1 \
-                -d guard.rules_file=/tmp/php-guard-rules-inc.txt \
-                -d guard.whitelist_file=/tmp/php-guard-whitelist-inc.txt \
-                -d guard.log_file=/tmp/php-guard-inc.log \
-                tests/test_include_hook.php
-          RC_INC=$?
-
-          # ---- per-rule action=log (staged rollout) ----
-          : > /tmp/php-guard-rules-al.txt
-          : > /tmp/php-guard-whitelist-al.txt
-
-          run_with_gdb "per-rule action=log" \
-            php $EXT -d guard.mode=block_pattern \
-                $OWN \
-                -d guard.allow_runtime_reload=1 \
-                -d guard.rules_file=/tmp/php-guard-rules-al.txt \
-                -d guard.whitelist_file=/tmp/php-guard-whitelist-al.txt \
-                -d guard.log_file=/tmp/php-guard-al.log \
-                tests/test_rule_action_log.php
-          RC_ALOG=$?
-
-          # ---- backtrace on LOG lines + ISO-8601 UTC timestamps ----
-          run_with_gdb "backtrace_log" \
-            php $EXT -d guard.mode=log \
-                -d guard.rules_file= \
-                -d guard.backtrace_log=1 \
-                -d guard.log_file=/tmp/php-guard-btlog.log \
-                tests/test_backtrace_log.php
-          RC_BTLOG=$?
-
-          # ---- request-variable capture on BLOCK lines ----
-          : > /tmp/php-guard-rules-rv.txt
-          : > /tmp/php-guard-whitelist-rv.txt
-
-          run_with_gdb "request vars capture" \
-            php $EXT -d guard.mode=block_pattern \
-                $OWN \
-                -d guard.log_request_vars=1 \
-                -d guard.allow_runtime_reload=1 \
-                -d guard.rules_file=/tmp/php-guard-rules-rv.txt \
-                -d guard.whitelist_file=/tmp/php-guard-whitelist-rv.txt \
-                -d guard.log_file=/tmp/php-guard-rv.log \
-                tests/test_request_vars.php
-          RC_RVARS=$?
-
-          # ---- putenv() value redaction (default on + disabled run) ----
-          : > /tmp/php-guard-rules-ptv.txt
-          : > /tmp/php-guard-whitelist-ptv.txt
-
-          run_with_gdb "putenv redaction (default)" \
-            php $EXT -d guard.mode=block_pattern \
-                $OWN \
-                -d guard.redact_putenv=1 \
-                -d guard.allow_runtime_reload=1 \
-                -d guard.rules_file=/tmp/php-guard-rules-ptv.txt \
-                -d guard.whitelist_file=/tmp/php-guard-whitelist-ptv.txt \
-                -d guard.log_file=/tmp/php-guard-ptv.log \
-                tests/test_putenv_redact.php
-          RC_PTV=$?
-
-          : > /tmp/php-guard-rules-ptv0.txt
-          : > /tmp/php-guard-whitelist-ptv0.txt
-
-          run_with_gdb "putenv redaction disabled" \
-            env GUARD_PTV_NO_REDACT=1 \
-            php $EXT -d guard.mode=block_pattern \
-                $OWN \
-                -d guard.redact_putenv=0 \
-                -d guard.allow_runtime_reload=1 \
-                -d guard.rules_file=/tmp/php-guard-rules-ptv0.txt \
-                -d guard.whitelist_file=/tmp/php-guard-whitelist-ptv0.txt \
-                -d guard.log_file=/tmp/php-guard-ptv0.log \
-                tests/test_putenv_redact.php
-          RC_PTV0=$?
-
-          # ---- cached log fd + rotation detection (includes ~2 s sleep) ----
-          run_with_gdb "log rotation" \
-            php $EXT -d guard.mode=log \
-                -d guard.rules_file= \
-                -d guard.log_file=/tmp/php-guard-rot.log \
-                tests/test_log_rotation.php
-          RC_ROT=$?
-
-          # ---- request_id format (boot segment + getrandom) ----
-          run_with_gdb "request id" \
-            php $EXT -d guard.mode=log \
-                -d guard.rules_file= \
-                -d guard.log_file=/tmp/php-guard-rid.log \
-                tests/test_request_id.php
-          RC_RID=$?
-
-          # ---- log_channel gating (syslog emits are best-effort) ----
-          run_with_gdb "syslog channel" \
-            php $EXT -d guard.mode=log \
-                -d guard.rules_file= \
-                -d guard.log_channel=syslog \
-                -d guard.log_file=/tmp/php-guard-sl.log \
-                tests/test_syslog_channel.php
-          RC_SYSLOG=$?
-
-          echo "=== Result: LOG=$RC_LOG LOGHIT=$RC_LOGHIT BA=$RC_BA BP=$RC_BP EMPTY=$RC_EMPTY RL=$RC_RL NONE=$RC_NONE DIS=$RC_DIS POL=$RC_POL SYM=$RC_SYM ESC=$RC_ESC DEF=$RC_DEF OWNM=$RC_OWNM OWNW=$RC_OWNW ALLOW=$RC_ALLOW BYPASS=$RC_BYPASS FIELDS=$RC_FIELDS MRESET=$RC_MRESET PENV=$RC_PENV MAIL=$RC_MAIL INC=$RC_INC IMAP=$RC_IMAP ALOG=$RC_ALOG BTLOG=$RC_BTLOG RVARS=$RC_RVARS PTV=$RC_PTV PTV0=$RC_PTV0 ROT=$RC_ROT RID=$RC_RID SYSLOG=$RC_SYSLOG ==="
-          [ $RC_LOG   -eq 0 ] && \
-          [ $RC_LOGHIT -eq 0 ] && \
-          [ $RC_BA    -eq 0 ] && \
-          [ $RC_BP    -eq 0 ] && \
-          [ $RC_EMPTY -eq 0 ] && \
-          [ $RC_RL    -eq 0 ] && \
-          [ $RC_NONE  -eq 0 ] && \
-          [ $RC_DIS   -eq 0 ] && \
-          [ $RC_POL   -eq 0 ] && \
-          [ $RC_SYM   -eq 0 ] && \
-          [ $RC_ESC   -eq 0 ] && \
-          [ $RC_DEF   -eq 0 ] && \
-          [ $RC_OWNM  -eq 0 ] && \
-          [ $RC_OWNW  -eq 0 ] && \
-          [ $RC_ALLOW  -eq 0 ] && \
-          [ $RC_BYPASS -eq 0 ] && \
-          [ $RC_FIELDS -eq 0 ] && \
-          [ $RC_MRESET -eq 0 ] && \
-          [ $RC_PENV   -eq 0 ] && \
-          [ $RC_MAIL   -eq 0 ] && \
-          [ $RC_INC    -eq 0 ] && \
-          [ $RC_IMAP   -eq 0 ] && \
-          [ $RC_ALOG   -eq 0 ] && \
-          [ $RC_BTLOG  -eq 0 ] && \
-          [ $RC_RVARS  -eq 0 ] && \
-          [ $RC_PTV    -eq 0 ] && \
-          [ $RC_PTV0   -eq 0 ] && \
-          [ $RC_ROT    -eq 0 ] && \
-          [ $RC_RID    -eq 0 ] && \
-          [ $RC_SYSLOG -eq 0 ]
+      - name: Functional test suite
+        run: bash tests/functional-suite.sh "$PWD/modules/guard.so"
 
       - name: Notifier unit tests
         run: python3 tests/test_notifier_unit.py
 
       - name: Memory check (valgrind, guard-only leaks)
-        run: |
-          # Populate rules so getline() loop body actually runs (empty file
-          # -> getline returns -1 -> loop skipped -> free(line) never
-          # exercised).
-          printf 'exec\t^never-matches$\n*\tZZZ\n' \
-            > /tmp/php-guard-rules-valgrind.txt
-
-          USE_ZEND_ALLOC=0 valgrind \
-            --leak-check=full \
-            --show-leak-kinds=definite,indirect \
-            --num-callers=30 \
-            --log-file=/tmp/valgrind.log \
-            php -d extension=./modules/guard.so \
-                -d guard.mode=block_pattern \
-                -d guard.policy_owner='*' \
-                -d guard.policy_group='*' \
-                -d guard.rules_file=/tmp/php-guard-rules-valgrind.txt \
-                -d guard.allow_runtime_reload=1 \
-                -r 'guard_reload(); guard_reload(); guard_reload(); echo "ok\n";' \
-            >/dev/null 2>&1 || true
-
-          python3 - /tmp/valgrind.log <<'PY'
-          import sys, re
-
-          header_re = re.compile(
-              r'^==\d+==\s+\d[\d,]*\s+bytes?\s+in\s+\d[\d,]*\s+blocks?\s+'
-              r'(?:are|is)\s+(?:definitely|indirectly)\s+lost\s+in\s+loss\s+record'
-          )
-          # Frame line for a function defined in guard.c.  All symbols in
-          # guard.c are named guard_* or hook_*; an inlined guard_ helper
-          # still shows up under its guard_ caller.
-          frame_re = re.compile(
-              r'^==\d+==\s+(?:at|by)\s+0x[0-9A-Fa-f]+:\s+'
-              r'(?:guard_|hook_)\w+\s*\('
-          )
-
-          bad = []
-          current = []
-          in_record = False
-          is_bad = False
-          total_records = 0
-
-          for line in open(sys.argv[1]):
-              if header_re.match(line):
-                  if in_record:
-                      total_records += 1
-                      if is_bad:
-                          bad.append(''.join(current))
-                  current = [line]
-                  in_record = True
-                  is_bad = False
-              elif in_record:
-                  current.append(line)
-                  if frame_re.match(line):
-                      is_bad = True
-              # lines before the first leak record (HEAP SUMMARY, Command:)
-              # are ignored
-
-          if in_record:
-              total_records += 1
-              if is_bad:
-                  bad.append(''.join(current))
-
-          if bad:
-              for rec in bad:
-                  print(rec, end='')
-              print(f"FAIL: {len(bad)} leak record(s) attributed to guard_",
-                    file=sys.stderr)
-              sys.exit(1)
-
-          print(f"OK: {total_records} leak record(s), none from guard_")
-          PY
+        run: bash tests/memory-check.sh "$PWD/modules/guard.so"
 
   notifier:
     name: WeCom notifier (modes, unit verify, installer e2e)

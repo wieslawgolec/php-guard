@@ -3,7 +3,7 @@
 **php-guard** is a PHP extension that hooks a set of dangerous functions and `eval()`, logs every call, and can optionally block them according to configurable POSIX Extended Regular Expression rules.  
 It supports PHP 7.0 through 8.7 (including the current git master).
 
-**Current version:** 0.0.3-alpha
+**Current version:** 0.0.4-alpha
 
 ## Features
 

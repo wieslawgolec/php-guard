@@ -523,21 +523,31 @@ RC_NORM=$?
 # ---- offline rule tester (guard.test_rule, CLI startup) ----
 # The tester prints its report at RINIT and forces guard.mode=none; run
 # it against a small rules file and verify the report's key lines.  The
-# -d value is inner-quoted because it contains '|' (PHP parses unquoted
-# -d values as INI expressions).
+# -d values are inner-quoted because they may contain '|' (PHP parses
+# unquoted -d values as INI expressions).  The glob probe runs over a
+# controlled directory with two known files, so the expected expansion
+# (both matches, lexically sorted, space-joined) is deterministic on
+# every filesystem — a system path like /b?n/c?t would depend on the
+# host's /bin contents and readdir order.
 printf 'exec\t\\bcat\\b\n' > /tmp/php-guard-rules-tester.txt
 printf 'exec\t^cat\n' > /tmp/php-guard-whitelist-tester.txt
+TESTER_GLOB_DIR="/tmp/php-guard-tester-glob.$$"
+rm -rf "$TESTER_GLOB_DIR"
+mkdir -p "$TESTER_GLOB_DIR"
+: > "$TESTER_GLOB_DIR/cut"
+: > "$TESTER_GLOB_DIR/cat"
 
 echo "::group::Rule tester (glob)"
 php $EXT -d guard.mode=block_pattern \
     $OWN \
     -d guard.rules_file=/tmp/php-guard-rules-tester.txt \
     -d guard.whitelist_file=/tmp/php-guard-whitelist-tester.txt \
-    -d 'guard.test_rule="exec /b?n/c?t /etc/passwd"' \
+    -d "guard.test_rule=\"exec $TESTER_GLOB_DIR/c?t /etc/passwd\"" \
     -r '' | tee /tmp/php-guard-tester-glob.out
 RC_TESTER1=${PIPESTATUS[0]}
 grep -q "offline rule tester" /tmp/php-guard-tester-glob.out && \
-grep -q "normalized : /bin/cat" /tmp/php-guard-tester-glob.out && \
+grep -qF "normalized : $TESTER_GLOB_DIR/cat $TESTER_GLOB_DIR/cut /etc/passwd" \
+  /tmp/php-guard-tester-glob.out && \
 grep -q "BLOCK — rule" /tmp/php-guard-tester-glob.out || RC_TESTER1=1
 echo "--- rule tester (glob) exit: $RC_TESTER1 ---"
 echo "::endgroup::"
@@ -553,6 +563,8 @@ RC_TESTER2=${PIPESTATUS[0]}
 grep -q "whitelist       : ALLOW" /tmp/php-guard-tester-wl.out || RC_TESTER2=1
 echo "--- rule tester (whitelist) exit: $RC_TESTER2 ---"
 echo "::endgroup::"
+
+rm -rf "$TESTER_GLOB_DIR"
 
 RC_TESTER=0
 [ "$RC_TESTER1" -eq 0 ] && [ "$RC_TESTER2" -eq 0 ] || RC_TESTER=1

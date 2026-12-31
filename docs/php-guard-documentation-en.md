@@ -437,7 +437,7 @@ This bounded rendering makes `proc_open(['/bin/sh','-c',$cmd])` and `pcntl_exec(
 - `\x` hex, octal and `$'…'` ANSI-C escape sequences are decoded (`$'ca\x74'` → `cat`);
 - `${IFS}` and bare `$IFS` are expanded to a space (`cat${IFS}/etc/passwd` → `cat /etc/passwd`);
 - unquoted newlines, carriage returns and tabs are folded to spaces;
-- **wildcard globs in absolute path words are expanded against the filesystem** the way the executing shell would (`/b?n/c?t` → `/bin/cat`), so a rule on the real binary catches the obfuscated invocation; multiple matches expand to the space-joined list, and words whose globs have no match (or exceed the bounded scan) keep their literal form;
+- **wildcard globs in absolute path words are expanded against the filesystem** the way the executing shell would (`/b?n/c?t` → `/bin/cat`), so a rule on the real binary catches the obfuscated invocation; multiple matches expand to the space-joined list in lexical order (shells sort pathname expansion; byte order is used here so the result is deterministic across filesystems and locales), and words whose globs have no match (or exceed the bounded scan) keep their literal form;
 - **inline base64 tokens are decoded when the command pipes through a base64 decoder** (`echo <b64>|base64 -d|sh`): the decoded, printable payload is appended to the normalized copy, so rules match what the shell will actually execute, not just the ciphertext.
 
 Both additions only ever *add* match candidates for the rule engine (fail-safe: more blocking, never less) and run inside the existing single normalization pass — a few microseconds on the cold path of a process-execution call that is already paying `fork`/`execve`.

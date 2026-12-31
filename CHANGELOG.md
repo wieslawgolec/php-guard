@@ -52,8 +52,11 @@ All notable changes to php-guard are documented here. Format follows
   defeats quote/`${IFS}`/ANSI-C obfuscation for the process-execution
   functions now, inside the same single pass: expands wildcard globs in
   absolute path words against the filesystem the way the executing
-  shell would (`/b?n/c?t` → `/bin/cat`, multiple matches space-joined,
-  bounded scans), and decodes base64-shaped tokens when the command
+  shell would (`/b?n/c?t` → `/bin/cat`, multiple matches space-joined
+  in lexical order like the shell's sorted pathname expansion — byte
+  order, so the result is deterministic across filesystems and locales,
+  unlike raw readdir order —, bounded scans), and decodes base64-shaped
+  tokens when the command
   pipes through a base64 decoder (`echo <b64>|base64 -d|sh` — the
   printable payload is appended to the normalized copy so rules match
   what actually runs).  Both only ever ADD match candidates

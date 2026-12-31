@@ -669,14 +669,27 @@ static zend_bool guard_b64_printable(const char *s, size_t len)
     return 1;
 }
 
+/* Shell-faithful ordering of one component's matches.  Shells present
+ * pathname expansion in lexical order (POSIX); readdir(3) order is a
+ * filesystem implementation detail (ext4 returns hash order), so
+ * without an explicit sort the expanded word — and with it the
+ * normalized match subject and the rule-tester output — would differ
+ * between machines for the same command.  Byte order (strcmp, not
+ * strcoll) keeps the result locale-independent and therefore
+ * deterministic everywhere. */
+static int guard_glob_path_cmp(const void *a, const void *b)
+{
+    return strcmp((const char *)a, (const char *)b);
+}
+
 /* Expand one absolute path word that contains glob metacharacters the
  * way the executing shell would: every wildcard component is resolved
  * against the filesystem, so /b?n/c?t becomes /bin/cat and the rules
  * see the path that actually runs.  Bounds keep the cost at
  * microseconds; when any bound is exceeded, or a wildcard component
  * has no match (the shell then keeps the literal pattern), the word is
- * left untouched.  Multiple matches expand to space-joined paths —
- * that is what the shell would execute. */
+ * left untouched.  Multiple matches expand to space-joined paths in
+ * lexical order — that is what the shell would execute. */
 static void guard_normalize_glob_word(smart_str *word)
 {
     char path[GUARD_GLOB_MAX_WORD];
@@ -785,6 +798,11 @@ static void guard_normalize_glob_word(smart_str *word)
         if (nnext == 0) {
             return;                /* no match: the shell keeps the literal */
         }
+        /* Shells sort pathname expansion; sort each component's matches
+         * (full accumulated paths) so the final word is deterministic
+         * across filesystems and locales. */
+        qsort(next, (size_t)nnext, GUARD_GLOB_MAX_WORD,
+              guard_glob_path_cmp);
         memcpy(cands, next, sizeof(cands));
         ncand = nnext;
     }

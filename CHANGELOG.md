@@ -5,6 +5,128 @@ All notable changes to php-guard are documented here. Format follows
 
 ## [Unreleased 0.0.5-alpha]
 
+### Added
+
+- **PCRE2 (JIT) rule matching, auto-detected at configure time.**  When
+  `pcre2.h` and `libpcre2-8` are present (`--enable-guard-pcre2`,
+  default auto-detect), rules compile through `pcre2_compile()` +
+  `pcre2_jit_compile()` instead of POSIX `regcomp()`/`regexec()`.  PHP
+  7.3+ already links the same shared libpcre2 on distro builds, so the
+  JIT matcher usually beats glibc's `regexec()` with **zero extra
+  library pages**; `pcre2_match()` additionally enforces match limits
+  (catastrophic-backtracking protection POSIX never had).  Without the
+  header/library, or with `--disable-guard-pcre2`, the untouched POSIX
+  ERE path compiles — same grammar, same behaviour — and
+  `php -i`/`phpinfo()` now shows the active engine (plus the loaded
+  policy sizes) in a new php-guard section.  Note for the
+  `PHP_ARG_ENABLE` flag: the feature is registered as a non-extension
+  option so `--disable-guard-pcre2` works in phpize builds.
+
+- **Structured JSON log lines (`guard.log_format=json`).**  One JSON
+  object per line with the same fields the text format carries, typed:
+  `ts`, `pid`, `request_id`, `ip`, `host`, `uri`, `method`,
+  `user_agent`, `func`, `args`, `file`, `line`, `action`, `rule`,
+  `backtrace`, `request_vars`, `referer` — numbers as numbers, absent
+  request fields (CLI runs, missing headers) as `null`, every line with
+  the identical key set for stable downstream schemas.  Built for log
+  shippers (Filebeat/Vector/fluent-bit) and SIEM pipelines that prefer
+  structured records over splitting on `" | "`.  The line is assembled
+  in the same single `smart_str` buffer the text `fprintf` consumes, so
+  the per-event cost is unchanged; `text` (default) keeps the historic
+  byte layout, and the syslog channel is unaffected.  The notifier
+  daemon parses both formats.
+
+- **`guard.include_filter` — prefix/wrapper prefilter for the
+  include/require visibility hook (performance).**  Framework
+  applications include hundreds of files per request; with the filter
+  set (e.g. `guard.include_filter=/tmp/,/dev/shm,php://,://`), every
+  path that does not start with one of the configured prefixes — or,
+  for the special `://` entry, contain a stream wrapper marker — skips
+  the indicator scan, the include-rule evaluation and the log write
+  entirely: a handful of `strncmp` calls instead of the full hook
+  body.  Empty (default) keeps the previous behaviour; the filter only
+  narrows what gets *logged* and never blocks.
+
+- **Shell normalization expands wildcard globs and decodes inline
+  base64 payloads (cold path only).**  The normalizer that already
+  defeats quote/`${IFS}`/ANSI-C obfuscation for the process-execution
+  functions now, inside the same single pass: expands wildcard globs in
+  absolute path words against the filesystem the way the executing
+  shell would (`/b?n/c?t` → `/bin/cat`, multiple matches space-joined,
+  bounded scans), and decodes base64-shaped tokens when the command
+  pipes through a base64 decoder (`echo <b64>|base64 -d|sh` — the
+  printable payload is appended to the normalized copy so rules match
+  what actually runs).  Both only ever ADD match candidates
+  (fail-safe: more blocking, never less) and cost microseconds on a
+  path that is already paying `fork`/`execve`.  Inputs without globs
+  and base64 normalize byte-identically to before; covered by the new
+  `tests/test_shell_normalize.php` (also a regression guard for the
+  quote/`${IFS}`/ANSI-C behaviour).
+
+- **Offline rule tester (`guard.test_rule`, CLI/phpdbg only).**  Set to
+  `<function> <args>`, guard prints at request startup which loaded
+  rules and whitelist entries match the sample call (raw **and**
+  shell-normalized) and the verdict each operating mode would produce,
+  then forces `guard.mode=none` for the remainder of the request — a
+  dry run for staging `block_pattern` rollouts without gambling the
+  ruleset.  Refused with a startup warning on web SAPIs, so a stray
+  `php.ini` entry can never disable guard on a production pool.
+  Exercised by the functional suite (glob and whitelist verdicts).
+
+- **Notifier daemon: Slack, Discord and generic JSON webhooks alongside
+  WeCom.**  Each channel (BLOCK/ALLOW/LOG) can carry any combination of
+  `WECOM_URL_*`, `SLACK_URL_*`, `DISCORD_URL_*` and `WEBHOOK_URL_*`
+  destinations; an event goes to every configured destination of its
+  channel and one BLOCK URL of any provider is required.  Per-provider
+  payloads (WeCom markdown / Slack `text` / Discord `content` / generic
+  `{"text": …}`), per-provider content limits (Discord 2000, Slack 3000
+  bytes), HTTP `429` handling with `Retry-After` (capped at 60 s), and
+  a default webhook host allow-list covering all built-in providers.
+  Existing WeCom-only configs behave exactly as before.  The notifier
+  also parses `guard.log_format=json` lines.  Adding formatters costs
+  the PHP request nothing — the daemon tails the log asynchronously.
+
+- **PECL / PIE packaging (`package.xml`, `composer.json`).**  The
+  extension can now be installed with `pecl install guard` / pickle, or
+  with PIE (`composer require wieslawgolec/php-guard --binary`), using
+  the same `config.m4` and the same configure flags as a source build;
+  the source package built by `tools/package.sh --source` carries both
+  manifests.
+
+- **README refactoring with sample log output.**  New table of
+  contents, a "Sample log output" section showing real text-format and
+  JSON-format BLOCK lines (including the redaction shapes and the
+  trailing tab fields), a configuration quick-reference table, the
+  offline rule tester in the rule-grammar section, PECL/PIE
+  installation instructions, and documentation for every new feature.
+  The English documentation gains the new directives, the JSON log
+  format section, the extended shell-normalization description and the
+  multi-provider notifier reference.
+
+### Changed
+
+- `guard-notifier.py`: the WeCom send path was generalized into a
+  provider table (`send_webhook`); `send_wecom()` remains as a
+  compatibility alias.  `--check`/`--test` iterate all configured
+  destinations of all providers.  Configuration error messages and the
+  `test_all_ok` notice are provider-neutral now (translated in all
+  three languages).
+
+### Testing
+
+- New functional tests: `tests/test_log_format_json.php` (JSON line
+  schema, typing, escaping, null fields),
+  `tests/test_include_filter.php` (prefilter passes /tmp and wrappers,
+  skips non-matching paths even when an include rule would match),
+  `tests/test_shell_normalize.php` (glob expansion, multi-match
+  expansion, no-match literal, base64 decode with and without decoder,
+  plus regression guards for quote/`${IFS}`/ANSI-C normalization), and
+  bash-level rule-tester checks in `tests/functional-suite.sh`.  The
+  suite runs them with the PCRE2 build; the POSIX fallback build passes
+  the same suite.
+- `tests/test_notifier_unit.py`: new `TestJsonLogFormat` and
+  `TestWebhookProviders` test classes (26 tests total, up from 14).
+
 ## [0.0.4-alpha]
 
 ### Added

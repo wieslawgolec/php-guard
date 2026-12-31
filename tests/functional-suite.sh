@@ -475,7 +475,89 @@ run_with_gdb "syslog channel" \
       tests/test_syslog_channel.php
 RC_SYSLOG=$?
 
-echo "=== Result: SMOKE=$RC_SMOKE LOG=$RC_LOG LOGHIT=$RC_LOGHIT BA=$RC_BA BP=$RC_BP EMPTY=$RC_EMPTY RL=$RC_RL NONE=$RC_NONE DIS=$RC_DIS POL=$RC_POL SYM=$RC_SYM ESC=$RC_ESC DEF=$RC_DEF OWNM=$RC_OWNM OWNW=$RC_OWNW ALLOW=$RC_ALLOW BYPASS=$RC_BYPASS FIELDS=$RC_FIELDS MRESET=$RC_MRESET PENV=$RC_PENV MAIL=$RC_MAIL IMAP=$RC_IMAP INC=$RC_INC ALOG=$RC_ALOG BTLOG=$RC_BTLOG RVARS=$RC_RVARS PTV=$RC_PTV PTV0=$RC_PTV0 ROT=$RC_ROT RID=$RC_RID SYSLOG=$RC_SYSLOG ==="
+# ---- guard.log_format=json: one JSON object per log line ----
+: > /tmp/php-guard-rules-json.txt
+: > /tmp/php-guard-whitelist-json.txt
+
+run_with_gdb "JSON log format" \
+  php $EXT -d guard.mode=block_pattern \
+      $OWN \
+      -d guard.log_format=json \
+      -d guard.allow_runtime_reload=1 \
+      -d guard.rules_file=/tmp/php-guard-rules-json.txt \
+      -d guard.whitelist_file=/tmp/php-guard-whitelist-json.txt \
+      -d guard.log_file=/tmp/php-guard-json.log \
+      tests/test_log_format_json.php
+RC_JSON=$?
+
+# ---- guard.include_filter: prefix/wrapper prefilter for include_hook ----
+: > /tmp/php-guard-rules-incf.txt
+: > /tmp/php-guard-whitelist-incf.txt
+
+run_with_gdb "include_filter prefilter" \
+  php $EXT -d guard.mode=log \
+      $OWN \
+      -d guard.include_hook=1 \
+      -d "guard.include_filter=/tmp/,://" \
+      -d guard.allow_runtime_reload=1 \
+      -d guard.rules_file=/tmp/php-guard-rules-incf.txt \
+      -d guard.whitelist_file=/tmp/php-guard-whitelist-incf.txt \
+      -d guard.log_file=/tmp/php-guard-incf.log \
+      tests/test_include_filter.php
+RC_INCF=$?
+
+# ---- shell normalization: glob expansion + inline base64 decode ----
+: > /tmp/php-guard-rules-norm.txt
+: > /tmp/php-guard-whitelist-norm.txt
+
+run_with_gdb "shell normalization (glob + base64)" \
+  php $EXT -d guard.mode=block_pattern \
+      $OWN \
+      -d guard.allow_runtime_reload=1 \
+      -d guard.rules_file=/tmp/php-guard-rules-norm.txt \
+      -d guard.whitelist_file=/tmp/php-guard-whitelist-norm.txt \
+      -d guard.log_file=/tmp/php-guard-norm.log \
+      tests/test_shell_normalize.php
+RC_NORM=$?
+
+# ---- offline rule tester (guard.test_rule, CLI startup) ----
+# The tester prints its report at RINIT and forces guard.mode=none; run
+# it against a small rules file and verify the report's key lines.  The
+# -d value is inner-quoted because it contains '|' (PHP parses unquoted
+# -d values as INI expressions).
+printf 'exec\t\\bcat\\b\n' > /tmp/php-guard-rules-tester.txt
+printf 'exec\t^cat\n' > /tmp/php-guard-whitelist-tester.txt
+
+echo "::group::Rule tester (glob)"
+php $EXT -d guard.mode=block_pattern \
+    $OWN \
+    -d guard.rules_file=/tmp/php-guard-rules-tester.txt \
+    -d guard.whitelist_file=/tmp/php-guard-whitelist-tester.txt \
+    -d 'guard.test_rule="exec /b?n/c?t /etc/passwd"' \
+    -r '' | tee /tmp/php-guard-tester-glob.out
+RC_TESTER1=${PIPESTATUS[0]}
+grep -q "offline rule tester" /tmp/php-guard-tester-glob.out && \
+grep -q "normalized : /bin/cat" /tmp/php-guard-tester-glob.out && \
+grep -q "BLOCK — rule" /tmp/php-guard-tester-glob.out || RC_TESTER1=1
+echo "--- rule tester (glob) exit: $RC_TESTER1 ---"
+echo "::endgroup::"
+
+echo "::group::Rule tester (whitelist)"
+php $EXT -d guard.mode=block_pattern \
+    $OWN \
+    -d guard.rules_file=/tmp/php-guard-rules-tester.txt \
+    -d guard.whitelist_file=/tmp/php-guard-whitelist-tester.txt \
+    -d 'guard.test_rule="exec cat /etc/passwd"' \
+    -r '' | tee /tmp/php-guard-tester-wl.out
+RC_TESTER2=${PIPESTATUS[0]}
+grep -q "whitelist       : ALLOW" /tmp/php-guard-tester-wl.out || RC_TESTER2=1
+echo "--- rule tester (whitelist) exit: $RC_TESTER2 ---"
+echo "::endgroup::"
+
+RC_TESTER=0
+[ "$RC_TESTER1" -eq 0 ] && [ "$RC_TESTER2" -eq 0 ] || RC_TESTER=1
+
+echo "=== Result: SMOKE=$RC_SMOKE LOG=$RC_LOG LOGHIT=$RC_LOGHIT BA=$RC_BA BP=$RC_BP EMPTY=$RC_EMPTY RL=$RC_RL NONE=$RC_NONE DIS=$RC_DIS POL=$RC_POL SYM=$RC_SYM ESC=$RC_ESC DEF=$RC_DEF OWNM=$RC_OWNM OWNW=$RC_OWNW ALLOW=$RC_ALLOW BYPASS=$RC_BYPASS FIELDS=$RC_FIELDS MRESET=$RC_MRESET PENV=$RC_PENV MAIL=$RC_MAIL IMAP=$RC_IMAP INC=$RC_INC ALOG=$RC_ALOG BTLOG=$RC_BTLOG RVARS=$RC_RVARS PTV=$RC_PTV PTV0=$RC_PTV0 ROT=$RC_ROT RID=$RC_RID SYSLOG=$RC_SYSLOG JSON=$RC_JSON INCF=$RC_INCF NORM=$RC_NORM TESTER=$RC_TESTER ==="
 
 [ "$RC_SMOKE"  -eq 0 ] && \
 [ $RC_LOG   -eq 0 ] && \
@@ -507,4 +589,8 @@ echo "=== Result: SMOKE=$RC_SMOKE LOG=$RC_LOG LOGHIT=$RC_LOGHIT BA=$RC_BA BP=$RC
 [ $RC_PTV0   -eq 0 ] && \
 [ $RC_ROT    -eq 0 ] && \
 [ $RC_RID    -eq 0 ] && \
-[ $RC_SYSLOG -eq 0 ]
+[ $RC_SYSLOG -eq 0 ] && \
+[ $RC_JSON   -eq 0 ] && \
+[ $RC_INCF   -eq 0 ] && \
+[ $RC_NORM   -eq 0 ] && \
+[ $RC_TESTER -eq 0 ]

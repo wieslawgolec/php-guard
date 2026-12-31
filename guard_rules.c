@@ -125,14 +125,104 @@ static void guard_free_tokens(char **tokens, int count)
     }
 }
 
+/* --------------------------------------------------------------------- */
+/* Rule regex engine: PCRE2 (JIT) when built --enable-guard-pcre2 and     */
+/* libpcre2-8 is present, POSIX regcomp/regexec otherwise.  Both engines  */
+/* take the same rule grammar (POSIX ERE, GNU extensions in practice)     */
+/* and answer the same single question: does the pattern match anywhere   */
+/* in the subject.  See the PCRE2 block comment in guard_internal.h.      */
+/* --------------------------------------------------------------------- */
+
+/* Compile r->pattern into r.  Returns 0 on success, -1 on failure
+ * (regex_ok stays 0; the loader warns and skips the rule, exactly as
+ * the POSIX path always did). */
+static int guard_rule_regex_compile(guard_rule *r, int lineno, const char *path)
+{
+#ifdef HAVE_GUARD_PCRE2
+    int       errcode = 0;
+    PCRE2_SIZE erroffset = 0;
+
+    r->pcre2_code = pcre2_compile((PCRE2_SPTR)r->pattern,
+                                   PCRE2_ZERO_TERMINATED,
+                                   0,            /* default options: byte
+                                                  * oriented (no PCRE2_UTF —
+                                                  * subjects are arbitrary
+                                                  * argument bytes, and a
+                                                  * UTF validity error would
+                                                  * fail the match open) */
+                                   &errcode, &erroffset, NULL);
+    if (!r->pcre2_code) {
+        PCRE2_UCHAR msg[256];
+        pcre2_get_error_message(errcode, msg, sizeof(msg));
+        php_error_docref(NULL, E_WARNING,
+            "guard: PCRE2 compile error '%s' at offset %lu on line %d of %s",
+            (const char *)msg, (unsigned long)erroffset, lineno, path);
+        return -1;
+    }
+    /* Best effort: when the host libpcre2 has JIT support the compiled
+     * pattern gets a JIT machine and pcre2_match() uses it automatically.
+     * Without JIT the interpreter still matches, so a failure here is
+     * not a rule failure. */
+    pcre2_jit_compile(r->pcre2_code, PCRE2_JIT_COMPLETE);
+    r->pcre2_match = pcre2_match_data_create_from_pattern(r->pcre2_code,
+                                                          NULL);
+    if (!r->pcre2_match) {
+        pcre2_code_free(r->pcre2_code);
+        r->pcre2_code = NULL;
+        return -1;
+    }
+    return 0;
+#else
+    (void)lineno;
+    (void)path;
+    return regcomp(&r->regex, r->pattern,
+                   REG_EXTENDED | REG_NOSUB) == 0 ? 0 : -1;
+#endif
+}
+
+/* Release the compiled regex of a rule (loader rejection, reload,
+ * MSHUTDOWN). */
+static void guard_rule_regex_free(guard_rule *r)
+{
+#ifdef HAVE_GUARD_PCRE2
+    if (r->pcre2_match) {
+        pcre2_match_data_free(r->pcre2_match);
+        r->pcre2_match = NULL;
+    }
+    if (r->pcre2_code) {
+        pcre2_code_free(r->pcre2_code);
+        r->pcre2_code = NULL;
+    }
+#else
+    if (r->regex_ok && !r->is_wildcard) {
+        regfree(&r->regex);
+    }
+#endif
+}
+
+/* Does the compiled pattern of r match anywhere in args (NUL-terminated
+ * argument string)?  Callers hold GUARD_LOCK(), so the shared per-rule
+ * pcre2_match_data is never used concurrently. */
+static int guard_rule_regex_match(const guard_rule *r, const char *args)
+{
+#ifdef HAVE_GUARD_PCRE2
+    if (!r->pcre2_code || !r->pcre2_match) {
+        return 0;
+    }
+    return pcre2_match(r->pcre2_code,
+                       (PCRE2_SPTR)args, PCRE2_ZERO_TERMINATED,
+                       0, 0, r->pcre2_match, NULL) >= 0;
+#else
+    return regexec(&r->regex, args, 0, NULL, 0) == 0;
+#endif
+}
+
 /* Release every heap pointer owned by a rule (used both when a rule line
  * is rejected at load time and by guard_free_rules()). */
 static void guard_rule_clear(guard_rule *r)
 {
     int i;
-    if (r->regex_ok && !r->is_wildcard) {
-        regfree(&r->regex);
-    }
+    guard_rule_regex_free(r);
     free(r->function_name);
     free(r->pattern);
     for (i = 0; i < r->condition_count; i++) {
@@ -651,8 +741,7 @@ int guard_rule_matches(const guard_rule *r, const char *args_str,
     if (!r->regex_ok) {
         return 0;
     }
-    if (!r->is_wildcard &&
-        regexec(&r->regex, args_str, 0, NULL, 0) != 0) {
+    if (!r->is_wildcard && !guard_rule_regex_match(r, args_str)) {
         return 0;
     }
     for (i = 0; i < r->condition_count; i++) {
@@ -891,8 +980,7 @@ static void guard_load_file(const char *path,
 
         if (r->pattern[0] == '\0' || strcmp(r->pattern, "*") == 0) {
             r->is_wildcard = 1; r->regex_ok = 1;
-        } else if (regcomp(&r->regex, r->pattern,
-                           REG_EXTENDED | REG_NOSUB) == 0) {
+        } else if (guard_rule_regex_compile(r, lineno, path) == 0) {
             r->regex_ok = 1;
         } else {
             r->regex_ok = 0;

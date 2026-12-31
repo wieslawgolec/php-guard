@@ -89,6 +89,9 @@ PHP_GINIT_FUNCTION(guard)
     guard_globals->log_request_vars = 0;
     guard_globals->redact_putenv = 1;      /* fail-safe: redact by default */
     guard_globals->log_channel      = 0;    /* GUARD_LOG_CHANNEL_FILE */
+    guard_globals->log_format       = 0;    /* GUARD_LOG_FORMAT_TEXT */
+    guard_globals->include_filter   = "";
+    guard_globals->test_rule        = "";
     guard_globals->log_lines_this_request = 0;
     guard_globals->log_limit_reached = 0;
     guard_globals->request_id     = NULL;
@@ -101,6 +104,7 @@ PHP_GINIT_FUNCTION(guard)
 static PHP_INI_MH(OnUpdateMode);
 static PHP_INI_MH(OnUpdateEmptyRulesAction);
 static PHP_INI_MH(OnUpdateLogChannel);
+static PHP_INI_MH(OnUpdateLogFormat);
 
 PHP_INI_BEGIN()
     STD_PHP_INI_ENTRY("guard.log_file", GUARD_DEFAULT_LOG_FILE,
@@ -189,6 +193,38 @@ PHP_INI_BEGIN()
      * "both". */
     PHP_INI_ENTRY("guard.log_channel", "file", PHP_INI_SYSTEM,
                   OnUpdateLogChannel)
+    /* Line format of the file channel: "text" (default — the historic
+     * pipe/tab format, byte for byte) or "json" (one JSON object per
+     * line with the same fields, typed, for SIEM/log-shipper
+     * ingestion).  Net-neutral cost: the JSON line is built in the
+     * same single buffer the text line's fprintf consumes, and only
+     * when a hooked call is actually logged. */
+    PHP_INI_ENTRY("guard.log_format", "text", PHP_INI_SYSTEM,
+                  OnUpdateLogFormat)
+    /* Opt-in fast prefilter for guard.include_hook: comma-separated
+     * path prefixes ("/tmp/", "/dev/shm", "/var/www/uploads/") and
+     * stream-wrapper prefixes ("php://", "data://") whose entries are
+     * the ONLY include/require paths that may produce a log line or
+     * run the include rules; the special entry "://" means "any stream
+     * wrapper".  Empty (default) keeps the previous behaviour: every
+     * included path is checked against the indicators and the include
+     * rules.  Framework apps (Laravel/Symfony include hundreds of
+     * files per request) set this to skip the whole hook body for
+     * paths that cannot match. */
+    STD_PHP_INI_ENTRY("guard.include_filter", "",
+                      PHP_INI_SYSTEM, OnUpdateString,
+                      include_filter, zend_guard_globals, guard_globals)
+    /* Offline rule tester (CLI/phpdbg only).  When set to
+     * "<function> <args>" the extension prints, at request startup, a
+     * report of every loaded rule/whitelist entry matched against the
+     * sample call (raw and shell-normalized) plus the verdict each
+     * mode would produce, then forces guard.mode=none for the rest of
+     * the request (nothing is blocked while testing).  Refused with a
+     * startup warning on web SAPIs — a stray php.ini entry can never
+     * disable guard on a production pool. */
+    STD_PHP_INI_ENTRY("guard.test_rule", "",
+                      PHP_INI_SYSTEM, OnUpdateString,
+                      test_rule, zend_guard_globals, guard_globals)
 PHP_INI_END()
 
 static int guard_random_bytes(void *buf, size_t len)
@@ -508,11 +544,332 @@ static int guard_is_shell_func(const char *fn)
            strcmp(fn, "pcntl_exec") == 0;
 }
 
+/* --------------------------------------------------------------------- */
+/* Shell normalization (process-execution functions, block_pattern only)  */
+/*                                                                       */
+/* Rules for exec/system/shell_exec/passthru/proc_open/popen/pcntl_exec  */
+/* are also evaluated against a shell-normalized copy of the arguments.  */
+/* The pass runs ONLY on that cold path — the process functions already  */
+/* pay fork/execve, so a single bounded scan adds microseconds.          */
+/*                                                                       */
+/* The normalizer buffers one word at a time (words break at unquoted    */
+/* whitespace, unquoted shell control characters |&;<>()` and folded     */
+/* newlines/tabs), which since 0.0.5 additionally powers two cold-path   */
+/* checks inside the same pass:                                          */
+/*   - wildcard globs in absolute path words (/b?n/c?t) are expanded     */
+/*     against the filesystem (guard_normalize_glob_word), so a rule on  */
+/*     /bin/cat catches /b?n/c?t — what the shell actually executes;     */
+/*   - when the command pipes through a base64 decoder (… | base64 -d),  */
+/*     inline base64-looking words are decoded and the printable payload */
+/*     is appended to the normalized copy, so rules match the payload    */
+/*     the shell will decode, not just the ciphertext.                   */
+/* Inputs without globs and base64 decode byte-identically to the        */
+/* previous normalizer, and both additions only ever ADD match           */
+/* candidates for the rule engine (fail-safe: more blocking, never less, */
+/* and the raw-argument pass still runs first).                          */
+/* --------------------------------------------------------------------- */
+
+#ifndef FNM_PERIOD
+#define FNM_PERIOD 0
+#endif
+
+/* Bounds for the glob expansion (see guard_normalize_glob_word).  The
+ * directory-scan bound must comfortably cover real system directories
+ * (/usr/bin on a stock distro holds well over a thousand entries), or
+ * the primary use case (/b?n/c?t -> /bin/cat) would abort on the scan
+ * bound instead of expanding.  Everything here runs only on the cold
+ * shell-normalization path of block_pattern mode. */
+#define GUARD_GLOB_MAX_WORD     1024  /* longest expanded word            */
+#define GUARD_GLOB_MAX_CANDS    4     /* alternative paths kept           */
+#define GUARD_GLOB_MAX_WILDCARD 6     /* wildcard components per word     */
+#define GUARD_GLOB_MAX_DIRENTS  8192  /* directory entries scanned        */
+
+/* Bounds for the inline base64 decode. */
+#define GUARD_B64_MAX_CANDIDATES 4
+#define GUARD_B64_MAX_TOKEN      1024
+#define GUARD_B64_BUF            ((GUARD_B64_MAX_TOKEN * 3) / 4 + 1)
+
+static int guard_b64_val(unsigned char c)
+{
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+/* Does the word have the exact shape of a base64 token (>= 8 chars,
+ * multiple of 4, alphabet only, '=' padding only at the end)? */
+static zend_bool guard_b64_candidate(const char *w, size_t len)
+{
+    size_t i, pad = 0;
+
+    if (len < 8 || len > GUARD_B64_MAX_TOKEN || (len & 3) != 0) {
+        return 0;
+    }
+    for (i = 0; i < len; i++) {
+        if (w[i] == '=') {
+            pad++;
+        } else {
+            if (pad || guard_b64_val((unsigned char)w[i]) < 0) {
+                return 0;
+            }
+        }
+    }
+    return pad <= 2;
+}
+
+static zend_bool guard_b64_decode(const char *in, size_t inlen,
+                                  char *out, size_t outsz, size_t *outlen)
+{
+    size_t o = 0;
+    unsigned acc = 0;
+    int bits = 0;
+
+    for (size_t i = 0; i < inlen; i++) {
+        int v;
+        if (in[i] == '=') {
+            break;                      /* padding terminates the data */
+        }
+        v = guard_b64_val((unsigned char)in[i]);
+        if (v < 0) {
+            return 0;
+        }
+        acc = (acc << 6) | (unsigned)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            if (o >= outsz) {
+                return 0;
+            }
+            out[o++] = (char)((acc >> bits) & 0xff);
+        }
+    }
+    *outlen = o;
+    return 1;
+}
+
+/* Only printable decodes are appended: binary junk in the match subject
+ * is noise, and a real payload is printable text. */
+static zend_bool guard_b64_printable(const char *s, size_t len)
+{
+    if (len < 4) {
+        return 0;
+    }
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '\n' || c == '\r' || c == '\t') {
+            continue;
+        }
+        if (c < 0x20 || c == 0x7f) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Expand one absolute path word that contains glob metacharacters the
+ * way the executing shell would: every wildcard component is resolved
+ * against the filesystem, so /b?n/c?t becomes /bin/cat and the rules
+ * see the path that actually runs.  Bounds keep the cost at
+ * microseconds; when any bound is exceeded, or a wildcard component
+ * has no match (the shell then keeps the literal pattern), the word is
+ * left untouched.  Multiple matches expand to space-joined paths —
+ * that is what the shell would execute. */
+static void guard_normalize_glob_word(smart_str *word)
+{
+    char path[GUARD_GLOB_MAX_WORD];
+    char cands[GUARD_GLOB_MAX_CANDS][GUARD_GLOB_MAX_WORD];
+    char next[GUARD_GLOB_MAX_CANDS][GUARD_GLOB_MAX_WORD];
+    int  ncand = 1;
+    int  wildcard_components = 0;
+    const char *p;
+    size_t len;
+    int  i;
+
+    if (!word->s) {
+        return;
+    }
+    len = ZSTR_LEN(word->s);
+    if (len == 0 || len >= sizeof(path)) {
+        return;
+    }
+    memcpy(path, ZSTR_VAL(word->s), len);
+    path[len] = '\0';
+    if (path[0] != '/' || path[len - 1] == '/') {
+        return;                    /* only absolute, no trailing slash */
+    }
+    if (strstr(path, "//") != NULL) {
+        return;
+    }
+
+    cands[0][0] = '/';
+    cands[0][1] = '\0';
+
+    p = path + 1;
+    while (*p) {
+        const char *pe = p;
+        size_t clen;
+        char comp[GUARD_GLOB_MAX_WORD];
+        int  nnext = 0;
+
+        while (*pe && *pe != '/') {
+            pe++;
+        }
+        clen = (size_t)(pe - p);
+        if (clen == 0 || clen >= sizeof(comp)) {
+            return;                /* keep the literal word */
+        }
+        memcpy(comp, p, clen);
+        comp[clen] = '\0';
+        p = (*pe == '/') ? pe + 1 : pe;
+
+        if (strpbrk(comp, "?*[") == NULL) {
+            /* plain component: extend every candidate path */
+            for (i = 0; i < ncand; i++) {
+                size_t cl = strlen(cands[i]);
+                int root = (cl == 1 && cands[i][0] == '/');
+                if (cl + clen + 2 >= GUARD_GLOB_MAX_WORD) {
+                    return;
+                }
+                if (!root) {
+                    cands[i][cl++] = '/';
+                }
+                memcpy(cands[i] + cl, comp, clen + 1);
+            }
+            continue;
+        }
+
+        if (++wildcard_components > GUARD_GLOB_MAX_WILDCARD) {
+            return;
+        }
+
+        for (i = 0; i < ncand; i++) {
+            DIR *d = opendir(cands[i]);
+            struct dirent *de;
+            int scanned = 0;
+
+            if (!d) {
+                continue;          /* unreadable dir: no matches from it */
+            }
+            while ((de = readdir(d)) != NULL) {
+                int wn;
+                if (++scanned > GUARD_GLOB_MAX_DIRENTS) {
+                    closedir(d);
+                    return;        /* too many entries: keep the literal */
+                }
+                if (de->d_name[0] == '.' &&
+                    (de->d_name[1] == '\0' ||
+                     (de->d_name[1] == '.' && de->d_name[2] == '\0'))) {
+                    continue;      /* shells never glob . and .. */
+                }
+                if (fnmatch(comp, de->d_name, FNM_PERIOD) != 0) {
+                    continue;
+                }
+                if (nnext >= GUARD_GLOB_MAX_CANDS) {
+                    closedir(d);
+                    return;        /* too many matches: keep the literal */
+                }
+                wn = snprintf(next[nnext], GUARD_GLOB_MAX_WORD, "%s/%s",
+                               (cands[i][1] == '\0') ? "" : cands[i],
+                               de->d_name);
+                if (wn < 0 || wn >= GUARD_GLOB_MAX_WORD) {
+                    closedir(d);
+                    return;
+                }
+                nnext++;
+            }
+            closedir(d);
+        }
+        if (nnext == 0) {
+            return;                /* no match: the shell keeps the literal */
+        }
+        memcpy(cands, next, sizeof(cands));
+        ncand = nnext;
+    }
+
+    /* Replace the word: single match in place, several matches
+     * space-joined (what the shell would execute). */
+    {
+        smart_str rep = {0};
+        for (i = 0; i < ncand; i++) {
+            if (i > 0) {
+                smart_str_appendc(&rep, ' ');
+            }
+            smart_str_appends(&rep, cands[i]);
+        }
+        smart_str_0(&rep);
+        if (rep.s) {
+            if (word->s) {
+                zend_string_release(word->s);
+            }
+            word->s = rep.s;
+        }
+    }
+}
+
 static void guard_append_shell_normalized(smart_str *out,
                                           const char *s, size_t len)
 {
     int sq = 0, dq = 0;
     int ansi = 0;   /* inside $'...' ANSI-C quoting */
+    smart_str word = {0};
+    int word_glob = 0;      /* current word has unquoted ? * or [        */
+    int prev_was_decoder = 0; /* previous word was <path>/base64        */
+    int b64_seen = 0;       /* a "base64 -d"-style decoder is in the cmd */
+    struct { char data[GUARD_B64_MAX_TOKEN]; size_t len; }
+        b64c[GUARD_B64_MAX_CANDIDATES];
+    int nb64c = 0;
+
+#define GUARD_NORM_PUTC(ch, glob) do { \
+        char _c = (char)(ch); \
+        smart_str_appendc(&word, _c); \
+        if ((glob) && (_c == '?' || _c == '*' || _c == '[')) { \
+            word_glob = 1; \
+        } \
+    } while (0)
+
+#define GUARD_NORM_FLUSH() do { \
+        const char *_w; \
+        size_t _wl; \
+        if (word.s && ZSTR_LEN(word.s) > 0) { \
+            if (word_glob) { \
+                guard_normalize_glob_word(&word); \
+            } \
+            /* terminate so strrchr/strcmp below see a C string */ \
+            smart_str_0(&word); \
+            _w = word.s ? ZSTR_VAL(word.s) : ""; \
+            _wl = word.s ? ZSTR_LEN(word.s) : 0; \
+            /* base64 decoder detection: "<path/>base64" then a decode \
+             * flag; the pipe/semicolon separators flush both as words */ \
+            { \
+                const char *_base = strrchr(_w, '/'); \
+                _base = _base ? _base + 1 : _w; \
+                if (strcmp(_base, "base64") == 0) { \
+                    prev_was_decoder = 1; \
+                } else { \
+                    if (prev_was_decoder && (strcmp(_w, "-d") == 0 || \
+                                             strcmp(_w, "-D") == 0 || \
+                                             strcmp(_w, "--decode") == 0)) { \
+                        b64_seen = 1; \
+                    } \
+                    prev_was_decoder = 0; \
+                } \
+            } \
+            if (nb64c < GUARD_B64_MAX_CANDIDATES && \
+                guard_b64_candidate(_w, _wl)) { \
+                memcpy(b64c[nb64c].data, _w, _wl); \
+                b64c[nb64c].len = _wl; \
+                nb64c++; \
+            } \
+            smart_str_appendl(out, _w, _wl); \
+        } \
+        if (word.s) { \
+            smart_str_free(&word); \
+        } \
+        word_glob = 0; \
+    } while (0)
 
     for (size_t i = 0; i < len; i++) {
         unsigned char c = (unsigned char)s[i];
@@ -534,7 +891,7 @@ static void guard_append_shell_normalized(smart_str *out,
                     isxdigit((unsigned char)s[i + 1]) &&
                     isxdigit((unsigned char)s[i + 2])) {
                     char h[3] = { s[i + 1], s[i + 2], 0 };
-                    smart_str_appendc(out, (char)strtoul(h, NULL, 16));
+                    GUARD_NORM_PUTC((char)strtoul(h, NULL, 16), 0);
                     i += 2;
                 } else if (n >= '0' && n <= '7') {
                     unsigned int v = n - '0';
@@ -544,11 +901,12 @@ static void guard_append_shell_normalized(smart_str *out,
                         v = v * 8 + (unsigned)(s[++i] - '0');
                         digits++;
                     }
-                    smart_str_appendc(out, (char)v);
+                    GUARD_NORM_PUTC((char)v, 0);
                 } else if (n == 'n' || n == 'r' || n == 't') {
-                    smart_str_appendc(out, ' ');   /* shell whitespace */
+                    GUARD_NORM_FLUSH();   /* shell whitespace */
+                    smart_str_appendc(out, ' ');
                 } else if (n == '\\' || n == '\'' || n == '"') {
-                    smart_str_appendc(out, (char)n);
+                    GUARD_NORM_PUTC((char)n, 0);
                 } else if (n == 'a' || n == 'b' || n == 'e' || n == 'E' ||
                            n == 'f' || n == 'v') {
                     /* control chars: match POSIX [[:cntrl:]] rules */
@@ -556,19 +914,20 @@ static void guard_append_shell_normalized(smart_str *out,
                         ['a'] = 0x07, ['b'] = 0x08, ['e'] = 0x1b,
                         ['E'] = 0x1b, ['f'] = 0x0c, ['v'] = 0x0b
                     };
-                    smart_str_appendc(out, (char)ctl[n]);
+                    GUARD_NORM_PUTC((char)ctl[n], 0);
                 } else {
                     /* unknown escape: bash keeps backslash and char */
-                    smart_str_appendc(out, '\\');
-                    smart_str_appendc(out, (char)n);
+                    GUARD_NORM_PUTC('\\', 0);
+                    GUARD_NORM_PUTC((char)n, 0);
                 }
                 continue;
             }
             if (c == '\n' || c == '\r' || c == '\t') {
+                GUARD_NORM_FLUSH();
                 smart_str_appendc(out, ' ');
                 continue;
             }
-            smart_str_appendc(out, (char)c);
+            GUARD_NORM_PUTC((char)c, 0);
             continue;
         }
 
@@ -578,7 +937,9 @@ static void guard_append_shell_normalized(smart_str *out,
                 isxdigit((unsigned char)s[i + 1]) &&
                 isxdigit((unsigned char)s[i + 2])) {
                 char h[3] = { s[i + 1], s[i + 2], 0 };
-                smart_str_appendc(out, (char)strtoul(h, NULL, 16));
+                /* a backslash-escaped char is literal for the shell:
+                 * never a glob metacharacter */
+                GUARD_NORM_PUTC((char)strtoul(h, NULL, 16), 0);
                 i += 2;
                 continue;
             }
@@ -590,10 +951,10 @@ static void guard_append_shell_normalized(smart_str *out,
                     v = v * 8 + (unsigned)(s[++i] - '0');
                     digits++;
                 }
-                smart_str_appendc(out, (char)v);
+                GUARD_NORM_PUTC((char)v, 0);
                 continue;
             }
-            smart_str_appendc(out, (char)n);
+            GUARD_NORM_PUTC((char)n, 0);
             continue;
         }
 
@@ -611,6 +972,7 @@ static void guard_append_shell_normalized(smart_str *out,
 
         if (!sq && c == '$') {
             if (i + 6 <= len && memcmp(s + i, "${IFS}", 6) == 0) {
+                GUARD_NORM_FLUSH();
                 smart_str_appendc(out, ' ');
                 i += 5;
                 continue;
@@ -618,6 +980,7 @@ static void guard_append_shell_normalized(smart_str *out,
             if (i + 4 <= len && memcmp(s + i, "$IFS", 4) == 0) {
                 char next = (i + 4 < len) ? s[i + 4] : 0;
                 if (!isalnum((unsigned char)next) && next != '_') {
+                    GUARD_NORM_FLUSH();
                     smart_str_appendc(out, ' ');
                     i += 3;
                     continue;
@@ -626,12 +989,54 @@ static void guard_append_shell_normalized(smart_str *out,
         }
 
         if (!sq && (c == '\n' || c == '\r' || c == '\t')) {
+            GUARD_NORM_FLUSH();
             smart_str_appendc(out, ' ');
             continue;
         }
 
-        smart_str_appendc(out, (char)c);
+        /* Word breaks at unquoted shell control characters, so
+         * "x|base64" separates the pipe from the decoder the same way
+         * "x | base64" does (the characters themselves are emitted
+         * verbatim — the normalized text is unchanged). */
+        if (!sq && !dq && (c == '|' || c == '&' || c == ';' ||
+                           c == '(' || c == ')' || c == '<' || c == '>' ||
+                           c == '`')) {
+            GUARD_NORM_FLUSH();
+            smart_str_appendc(out, (char)c);
+            continue;
+        }
+
+        /* Unquoted space ends the current word (quotes keep it inside
+         * the word); the space itself is emitted verbatim. */
+        if (!sq && !dq && c == ' ') {
+            GUARD_NORM_FLUSH();
+            smart_str_appendc(out, (char)c);
+            continue;
+        }
+
+        GUARD_NORM_PUTC((char)c, !sq && !dq);
     }
+
+    GUARD_NORM_FLUSH();
+
+    /* Inline base64 payloads: when the command pipes through a base64
+     * decoder, append the decoded form of every base64-shaped token so
+     * rules match the payload the shell will actually execute. */
+    if (b64_seen) {
+        for (int i = 0; i < nb64c; i++) {
+            char dec[GUARD_B64_BUF];
+            size_t declen = 0;
+            if (guard_b64_decode(b64c[i].data, b64c[i].len,
+                                 dec, sizeof(dec), &declen) &&
+                guard_b64_printable(dec, declen)) {
+                smart_str_appendc(out, ' ');
+                smart_str_appendl(out, dec, declen);
+            }
+        }
+    }
+
+#undef GUARD_NORM_FLUSH
+#undef GUARD_NORM_PUTC
 }
 
 /* Bounded rendering of array arguments so proc_open(['/bin/sh','-c',$cmd])
@@ -899,6 +1304,108 @@ static const char *guard_fh_filename(zend_file_handle *fh)
 
 static zend_op_array *(*orig_compile_file)(zend_file_handle *, int) = NULL;
 
+/* --------------------------------------------------------------------- */
+/* guard.include_filter — opt-in prefix/wrapper prefilter for the         */
+/* include/require visibility hook.                                       */
+/*                                                                       */
+/* Framework apps include hundreds of files per request; with the filter */
+/* set, every path that does not START with one of the configured        */
+/* prefixes (or, for the special "://" entry, contain a stream wrapper)  */
+/* skips the indicator scan, the include-rule evaluation and the log     */
+/* write — a handful of strncmp calls instead of the full hook body.     */
+/* Empty (default): previous behaviour, every path is checked.          */
+/* Parsed once at MINIT into this process-wide read-only table (INI is  */
+/* PHP_INI_SYSTEM, so it cannot change after MINIT; ZTS threads only    */
+/* ever read it).                                                        */
+/* --------------------------------------------------------------------- */
+#define GUARD_INCLUDE_FILTER_MAX 32
+
+typedef struct {
+    char  *prefix;       /* malloc'd path/wrapper prefix, no trailing slash trimming */
+    size_t len;
+    int    any_wrapper;  /* entry was "://" — match any "scheme://" anywhere */
+} guard_include_filter_entry;
+
+static guard_include_filter_entry
+    guard_include_filters[GUARD_INCLUDE_FILTER_MAX];
+static int guard_include_filter_count = 0;
+
+static void guard_include_filter_free(void)
+{
+    for (int i = 0; i < guard_include_filter_count; i++) {
+        free(guard_include_filters[i].prefix);
+        guard_include_filters[i].prefix = NULL;
+    }
+    guard_include_filter_count = 0;
+}
+
+static void guard_include_filter_parse(const char *spec)
+{
+    guard_include_filter_free();
+    if (!spec || !*spec) {
+        return;
+    }
+
+    const char *p = spec;
+    while (*p && guard_include_filter_count < GUARD_INCLUDE_FILTER_MAX) {
+        /* skip separators and whitespace */
+        while (*p == ',' || *p == ' ' || *p == '\t') {
+            p++;
+        }
+        const char *start = p;
+        while (*p && *p != ',' && *p != ' ' && *p != '\t') {
+            p++;
+        }
+        size_t elen = (size_t)(p - start);
+        if (elen == 0) {
+            continue;
+        }
+
+        guard_include_filter_entry *e =
+            &guard_include_filters[guard_include_filter_count];
+        e->any_wrapper = 0;
+        if (elen == 3 && memcmp(start, "://", 3) == 0) {
+            /* match any stream wrapper: php://, data://, phar://, http:// … */
+            e->any_wrapper = 1;
+            e->prefix = NULL;
+            e->len = 0;
+            guard_include_filter_count++;
+            continue;
+        }
+        e->prefix = malloc(elen + 1);
+        if (!e->prefix) {
+            return;
+        }
+        memcpy(e->prefix, start, elen);
+        e->prefix[elen] = '\0';
+        e->len = elen;
+        guard_include_filter_count++;
+    }
+
+    if (*p) {
+        php_error_docref(NULL, E_WARNING,
+            "guard: include_filter accepts at most %d entries; extra "
+            "entries ignored", GUARD_INCLUDE_FILTER_MAX);
+    }
+}
+
+/* Non-zero when the path is eligible for the include hook (matches a
+ * configured prefix or, for any_wrapper entries, contains "://"). */
+static int guard_include_filter_match(const char *path)
+{
+    for (int i = 0; i < guard_include_filter_count; i++) {
+        const guard_include_filter_entry *e = &guard_include_filters[i];
+        if (e->any_wrapper) {
+            if (strstr(path, "://") != NULL) {
+                return 1;
+            }
+        } else if (strncmp(path, e->prefix, e->len) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* Built-in suspicious-path indicators for include/require.  Cheap strstr
  * prefilter: a scheme marker (php://, data://, phar://, zip://, http:// …)
  * or a short-lived filesystem location commonly used to stage webshells.
@@ -970,6 +1477,17 @@ static zend_op_array *guard_compile_file(zend_file_handle *handle, int type)
 
     const char *fn = guard_fh_filename(handle);
     if (fn && *fn) {
+        /* guard.include_filter fast prefilter: when configured, only
+         * paths matching one of its prefixes (or containing a stream
+         * wrapper, for "://") reach the indicator scan, the include
+         * rules and the log — framework autoload paths are skipped for
+         * the price of a few strncmp calls.  Empty filter = previous
+         * behaviour (everything is checked). */
+        if (guard_include_filter_count > 0 &&
+            !guard_include_filter_match(fn)) {
+            return orig_compile_file(handle, type);
+        }
+
         const char *indicator = guard_include_indicator(fn);
         const char *alt_file = guard_includer_file();
         char *rule = NULL;
@@ -1297,6 +1815,26 @@ static PHP_INI_MH(OnUpdateLogChannel)
     return SUCCESS;
 }
 
+static PHP_INI_MH(OnUpdateLogFormat)
+{
+    if (!new_value || ZSTR_LEN(new_value) == 0) {
+        return SUCCESS;
+    }
+    const char *v = ZSTR_VAL(new_value);
+
+    if (strcasecmp(v, "text") == 0 || strcasecmp(v, "plain") == 0) {
+        GUARD_G(log_format) = GUARD_LOG_FORMAT_TEXT;
+    } else if (strcasecmp(v, "json") == 0) {
+        GUARD_G(log_format) = GUARD_LOG_FORMAT_JSON;
+    } else {
+        php_error_docref(NULL, E_WARNING,
+            "guard.log_format: invalid value '%s'; keeping 'text'", v);
+        GUARD_G(log_format) = GUARD_LOG_FORMAT_TEXT;
+        return FAILURE;
+    }
+    return SUCCESS;
+}
+
 static PHP_INI_MH(OnUpdateEmptyRulesAction)
 {
     if (!new_value || ZSTR_LEN(new_value) == 0) {
@@ -1387,6 +1925,198 @@ static void guard_check_uncovered_sinks(void)
         GUARD_G(rules_file) ? GUARD_G(rules_file) : "(null)");
 }
 
+/* --------------------------------------------------------------------- */
+/* Offline rule tester (guard.test_rule="<function> <args>", CLI/phpdbg   */
+/* only, runs at request startup before the script).                     */
+/*                                                                       */
+/* An administrator-side dry run of the policy engine: every loaded      */
+/* rule and whitelist entry is evaluated against the sample call (raw    */
+/* and shell-normalized) and the report shows which entries fire and     */
+/* what each operating mode would do.  It NEVER runs inside a web        */
+/* request (see the MINIT guard below) and forces guard.mode=none for    */
+/* the remainder of the request so nothing is blocked while testing.     */
+/* Canonical invocation:                                                 */
+/*   php -d extension=guard.so -d guard.rules_file=rules.conf \          */
+/*        -d guard.test_rule='exec rm -rf ${IFS}/tmp' -r ''              */
+/* --------------------------------------------------------------------- */
+static void guard_run_rule_tester(void)
+{
+    const char *spec = GUARD_G(test_rule) ? GUARD_G(test_rule) : "";
+    const char *sp = strpbrk(spec, " \t");
+    char func[64];
+    size_t flen;
+    const char *args = "";
+    smart_str norm = {0};
+    int have_norm = 0;
+    guard_match_ctx ctx;
+    int i;
+
+    if (sp) {
+        flen = (size_t)(sp - spec);
+        args = sp + 1;
+        while (*args == ' ' || *args == '\t') {
+            args++;
+        }
+    } else {
+        flen = strlen(spec);
+    }
+    if (flen == 0 || flen >= sizeof(func)) {
+        php_printf("guard.test_rule: expected '<function> <args>', e.g. "
+                   "-d 'guard.test_rule=exec rm -rf /tmp'\n");
+        return;
+    }
+    memcpy(func, spec, flen);
+    func[flen] = '\0';
+
+    php_printf("=== php-guard %s — offline rule tester ===\n",
+               GUARD_VERSION);
+    php_printf("rules      : %s\n",
+               (GUARD_G(rules_file) && *GUARD_G(rules_file))
+                   ? GUARD_G(rules_file) : "(none)");
+    php_printf("whitelist  : %s\n",
+               (GUARD_G(whitelist_file) && *GUARD_G(whitelist_file))
+                   ? GUARD_G(whitelist_file) : "(none)");
+    php_printf("function   : %s\n", func);
+    php_printf("args       : %s\n", args);
+
+    /* The shell-normalized copy the second match pass would use. */
+    if (guard_is_shell_func(func)) {
+        guard_append_shell_normalized(&norm, args, strlen(args));
+        smart_str_0(&norm);
+        if (norm.s && ZSTR_LEN(norm.s) > 0) {
+            have_norm = 1;
+            php_printf("normalized : %s\n", ZSTR_VAL(norm.s));
+        }
+    }
+
+    guard_ctx_init(&ctx, NULL, NULL);
+
+    GUARD_LOCK();
+
+    php_printf("loaded     : %d rule(s), %d whitelist entr%s\n",
+               rules_count, whitelist_count,
+               whitelist_count == 1 ? "y" : "ies");
+
+    php_printf("\nrule matches (raw args):\n");
+    for (i = 0; i < rules_count; i++) {
+        guard_rule *r = &rules[i];
+        if (strcmp(r->function_name, func) != 0 &&
+            strcmp(r->function_name, "*") != 0) {
+            continue;
+        }
+        php_printf("  #%-3d %-14s %-40s action=%-5s %s\n",
+                   i + 1, r->function_name,
+                   r->pattern ? r->pattern : "",
+                   r->action_log ? "log" : "block",
+                   guard_rule_matches(r, args, &ctx) ? "MATCH" : "-");
+    }
+    if (rules_count == 0) {
+        php_printf("  (no rules loaded)\n");
+    }
+
+    if (have_norm) {
+        php_printf("rule matches (shell-normalized args):\n");
+        for (i = 0; i < rules_count; i++) {
+            guard_rule *r = &rules[i];
+            if (strcmp(r->function_name, func) != 0 &&
+                strcmp(r->function_name, "*") != 0) {
+                continue;
+            }
+            php_printf("  #%-3d %-14s %-40s action=%-5s %s\n",
+                       i + 1, r->function_name,
+                       r->pattern ? r->pattern : "",
+                       r->action_log ? "log" : "block",
+                       guard_rule_matches(r, ZSTR_VAL(norm.s), &ctx)
+                           ? "MATCH" : "-");
+        }
+    }
+
+    php_printf("\nwhitelist (raw args):\n");
+    for (i = 0; i < whitelist_count; i++) {
+        guard_rule *w = &whitelist[i];
+        if (strcmp(w->function_name, func) != 0 &&
+            strcmp(w->function_name, "*") != 0) {
+            continue;
+        }
+        php_printf("  #%-3d %-14s %-40s %s\n",
+                   i + 1, w->function_name,
+                   w->pattern ? w->pattern : "",
+                   guard_rule_matches(w, args, &ctx) ? "MATCH" : "-");
+    }
+    if (whitelist_count == 0) {
+        php_printf("  (no whitelist loaded)\n");
+    }
+
+    /* Verdicts per operating mode (mirrors guard_check_block() plus the
+     * shell-normalized second pass of the hook). */
+    {
+        int wl = guard_whitelist_allows(func, args, &ctx);
+        int wl_norm = have_norm
+            ? guard_whitelist_allows(func, ZSTR_VAL(norm.s), &ctx) : 0;
+        char *rule_raw = NULL;
+        char *rule_norm = NULL;
+        int blk_raw = 0, blk_norm = 0;
+
+        blk_raw = guard_scan_rules(func, args, &ctx, &rule_raw);
+        if (!blk_raw && have_norm) {
+            blk_norm = guard_scan_rules(func, ZSTR_VAL(norm.s), &ctx,
+                                        &rule_norm);
+        }
+
+        php_printf("\nverdicts for this call:\n");
+        if (wl || wl_norm) {
+            php_printf("  whitelist       : ALLOW — matched whitelist.conf\n");
+        } else {
+            php_printf("  mode=log        : LOG (recorded, call allowed)\n");
+            php_printf("  mode=block_all  : BLOCK\n");
+            php_printf("  mode=block_pattern: ");
+            if (rules_count == 0) {
+                switch (GUARD_G(empty_rules_action)) {
+                    case GUARD_EMPTY_RULES_BLOCK:
+                        php_printf("BLOCK — (no_rules), empty_rules_action=block\n");
+                        break;
+                    case GUARD_EMPTY_RULES_LOG:
+                        php_printf("LOG — (no_rules), empty_rules_action=log\n");
+                        break;
+                    default:
+                        php_printf("ALLOW — (no_rules), empty_rules_action=allow\n");
+                        break;
+                }
+            } else if (blk_raw) {
+                php_printf("BLOCK — rule '%s'\n",
+                           (rule_raw && *rule_raw) ? rule_raw : "(block)");
+            } else if (blk_norm) {
+                php_printf("BLOCK — rule '%s' (shell-normalized args)\n",
+                           (rule_norm && *rule_norm) ? rule_norm : "(block)");
+            } else {
+                php_printf("ALLOW — no rule matched\n");
+            }
+        }
+        if (rule_raw) {
+            free(rule_raw);
+        }
+        if (rule_norm) {
+            free(rule_norm);
+        }
+    }
+
+    GUARD_UNLOCK();
+
+    if (strcmp(func, "include") == 0) {
+        php_printf("\nnote: include rules are evaluated by the log-only "
+                   "include hook\n      (guard.include_hook=1) and never "
+                   "block.\n");
+    }
+
+    php_printf("\nnote: guard.test_rule forced guard.mode=none for the "
+               "remainder of\n      this request; run it with an empty "
+               "script: -r ''\n");
+
+    if (norm.s) {
+        zend_string_release(norm.s);
+    }
+}
+
 PHP_MINIT_FUNCTION(guard)
 {
     REGISTER_INI_ENTRIES();
@@ -1397,6 +2127,21 @@ PHP_MINIT_FUNCTION(guard)
     guard_base_mode = GUARD_G(mode);
     guard_base_allow_log_file =
         strdup(GUARD_G(allow_log_file) ? GUARD_G(allow_log_file) : "");
+
+    /* Parse the include-filter spec into the process-wide table
+     * (PHP_INI_SYSTEM: final here, read-only afterwards). */
+    guard_include_filter_parse(GUARD_G(include_filter));
+
+    /* The offline rule tester is CLI/phpdbg-only by design: it prints a
+     * report at request startup and disables guard for the request.  A
+     * stray php.ini entry on a web SAPI must never do either, so refuse
+     * it loudly and ignore it (guard stays fully armed). */
+    if (GUARD_G(test_rule) && *GUARD_G(test_rule) && !guard_is_cli_sapi()) {
+        php_error_docref(NULL, E_WARNING,
+            "guard: guard.test_rule is set but this is not the cli/phpdbg "
+            "SAPI; the offline rule tester only runs on the command line "
+            "and is ignored here");
+    }
 
     guard_check_uncovered_sinks();
     guard_load_rules();
@@ -1431,6 +2176,7 @@ PHP_MSHUTDOWN_FUNCTION(guard)
     guard_log_close_caches();
     guard_free_rules();
     guard_free_dir_policies();
+    guard_include_filter_free();
     if (guard_base_allow_log_file) {
         free(guard_base_allow_log_file);
         guard_base_allow_log_file = NULL;
@@ -1493,6 +2239,15 @@ PHP_RINIT_FUNCTION(guard)
         guard_load_rules();
     }
 
+    /* Offline rule tester (guard.test_rule): runs at CLI/phpdbg request
+     * startup — after any mtime-triggered reload so the report reflects
+     * the freshest rules — and forces mode=none for the rest of the
+     * request.  Never active on web SAPIs (refused at MINIT). */
+    if (GUARD_G(test_rule) && *GUARD_G(test_rule) && guard_is_cli_sapi()) {
+        guard_run_rule_tester();
+        GUARD_G(mode) = GUARD_MODE_NONE;
+    }
+
     /* mb_send_mail() (mbstring) and imap_open() (imap) are registered by
      * their modules, which may be loaded after guard.  Retry any slot
      * that is not hooked yet on every request until the function
@@ -1530,6 +2285,34 @@ PHP_RSHUTDOWN_FUNCTION(guard)
     return SUCCESS;
 }
 
+/* phpinfo() / php -i section: version, active rule engine and the
+ * loaded policy sizes — the quick "what am I actually running on"
+ * check for operators. */
+PHP_MINFO_FUNCTION(guard)
+{
+    char counts[64];
+    int rc = 0, wc = 0;
+
+    GUARD_LOCK();
+    rc = rules_count;
+    wc = whitelist_count;
+    GUARD_UNLOCK();
+    snprintf(counts, sizeof(counts), "%d rules, %d whitelist", rc, wc);
+
+    php_info_print_table_start();
+    php_info_print_table_header(2, "php-guard support", "enabled");
+    php_info_print_table_row(2, "Version", GUARD_VERSION);
+#ifdef HAVE_GUARD_PCRE2
+    php_info_print_table_row(2, "Rule engine",
+                             "PCRE2 (JIT when available)");
+#else
+    php_info_print_table_row(2, "Rule engine", "POSIX ERE (regcomp/regexec)");
+#endif
+    php_info_print_table_row(2, "Loaded policy", counts);
+    php_info_print_table_end();
+    DISPLAY_INI_ENTRIES();
+}
+
 zend_module_entry guard_module_entry = {
     STANDARD_MODULE_HEADER,
     "guard",
@@ -1538,7 +2321,7 @@ zend_module_entry guard_module_entry = {
     PHP_MSHUTDOWN(guard),
     PHP_RINIT(guard),
     PHP_RSHUTDOWN(guard),
-    NULL,
+    PHP_MINFO(guard),
     GUARD_VERSION,
     PHP_MODULE_GLOBALS(guard),
     PHP_GINIT(guard),

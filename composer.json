@@ -1,0 +1,47 @@
+{
+    "name": "wieslawgolec/php-guard",
+    "description": "PHP extension that hooks dangerous functions (exec, system, proc_open, eval, ...), logs every call and can block them via configurable rules. Supports PHP 7.0-8.7, ZTS-safe, hardened rule loading, syslog channel and an optional webhook notifier daemon.",
+    "type": "php-ext",
+    "license": "MIT",
+    "keywords": [
+        "security",
+        "waf",
+        "hardening",
+        "webshell",
+        "audit",
+        "logging"
+    ],
+    "homepage": "https://github.com/wieslawgolec/php-guard",
+    "support": {
+        "issues": "https://github.com/wieslawgolec/php-guard/issues",
+        "source": "https://github.com/wieslawgolec/php-guard"
+    },
+    "authors": [
+        {
+            "name": "Wieslaw Golec",
+            "homepage": "https://github.com/wieslawgolec"
+        }
+    ],
+    "require": {
+        "php": ">=7.0",
+        "ext-pcre": "*"
+    },
+    "php-ext": {
+        "extension-name": "guard",
+        "configure-options": [
+            {
+                "name": "enable-guard",
+                "needs-value": false,
+                "description": "Enable php-guard support"
+            },
+            {
+                "name": "enable-guard-pcre2",
+                "needs-value": false,
+                "description": "Use libpcre2-8 (JIT) for rule matching when available (default: auto-detect, falls back to POSIX regexec)"
+            }
+        ]
+    },
+    "config": {
+        "optimize-autoloader": true
+    }
+}

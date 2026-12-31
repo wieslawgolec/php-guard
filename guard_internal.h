@@ -35,6 +35,7 @@
 #include <sys/un.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <time.h>
 #include <regex.h>
@@ -71,6 +72,27 @@
 #define GUARD_LOG_CHANNEL_FILE   0   /* guard.log_file only (default)   */
 #define GUARD_LOG_CHANNEL_SYSLOG 1   /* syslog BLOCK events only        */
 #define GUARD_LOG_CHANNEL_BOTH    2   /* file + syslog BLOCK events      */
+
+#define GUARD_LOG_FORMAT_TEXT 0   /* guard.log_format=text (default): the
+                                   * historic pipe/tab line format     */
+#define GUARD_LOG_FORMAT_JSON 1   /* guard.log_format=json: one JSON
+                                   * object per line (SIEM ingestion)  */
+
+/* PCRE2 rule engine.  When libpcre2-8 was found at configure time
+ * (HAVE_GUARD_PCRE2, --enable-guard-pcre2, default auto-detect) rules
+ * compile through pcre2_compile() + pcre2_jit_compile() instead of POSIX
+ * regcomp()/regexec().  PHP 7.3+ already loads libpcre2-8 into the
+ * process, so a distro PHP build reuses the resident copy: no extra
+ * library pages, and the JIT matcher is considerably faster than
+ * glibc's regexec().  Without the header/library, or with
+ * --disable-guard-pcre2, the code compiles the untouched POSIX path —
+ * same grammar, same behaviour.  All guard_rule_matches() callers hold
+ * GUARD_LOCK() and the engine is single-threaded on NTS builds, so the
+ * per-rule pcre2_match_data can be shared. */
+#ifdef HAVE_GUARD_PCRE2
+# define PCRE2_CODE_UNIT_WIDTH 8
+# include <pcre2.h>
+#endif
 
 #ifndef O_CLOEXEC
 #define O_CLOEXEC 0
@@ -148,6 +170,12 @@ typedef struct {
     char *function_name;
     char *pattern;
     regex_t regex;
+#ifdef HAVE_GUARD_PCRE2
+    pcre2_code       *pcre2_code;   /* compiled pattern (JIT when the host
+                                     * supports it); NULL on POSIX builds */
+    pcre2_match_data *pcre2_match;  /* 1-ovector match data, shared under
+                                     * GUARD_LOCK (see the comment above) */
+#endif
     int    regex_ok;
     int    is_wildcard;
     int    action_log;      /* matched rule records its rule text in the
@@ -211,6 +239,12 @@ ZEND_BEGIN_MODULE_GLOBALS(guard)
     zend_bool    log_request_vars; /* GET/POST/COOKIE on BLOCK lines        */
     zend_bool    redact_putenv;    /* redact secret putenv() values         */
     zend_long    log_channel;      /* file / syslog / both                  */
+    zend_long    log_format;       /* GUARD_LOG_FORMAT_TEXT / _JSON         */
+    char        *include_filter;   /* raw guard.include_filter spec (parsed
+                                     * into the process-wide table in
+                                     * guard.c at MINIT)                    */
+    char        *test_rule;        /* guard.test_rule: run the offline rule
+                                     * tester at CLI startup and stop       */
     zend_long    log_lines_this_request;
     zend_bool    log_limit_reached;
     zend_string *request_id;

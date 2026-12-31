@@ -1,0 +1,109 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<package packagerversion="1.10.23" version="2.0" xmlns="http://pear.php.net/dtd/package-2.0" xmlns:tasks="http://pear.php.net/dtd/tasks-1.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://pear.php.net/dtd/package-2.0 http://pear.php.net/dtd/package-2.0.xsd">
+ <name>guard</name>
+ <channel>pecl.php.net</channel>
+ <summary>PHP extension that hooks dangerous functions, logs every call and can block them via configurable rules</summary>
+ <description>php-guard hooks a set of dangerous functions (exec, system, shell_exec, passthru, proc_open, popen, pcntl_exec, putenv, dl, assert, mail, mb_send_mail, imap_open) and eval(), logs every call, and can optionally block them according to configurable POSIX ERE rules.
+
+Operating modes: log (default, safe to deploy), block_all (unconditionally blocks before any regex - the only bypass-resistant mode), block_pattern (regex rules), plus none/disabled. Rules and whitelist files are loaded through a hardened path (O_NOFOLLOW, owner/group checks, refusal of world-writable files). A per-directory secure policy system, a log-only include/require visibility hook, syslog/journald output, a fail2ban filter and an optional webhook notifier daemon (WeCom, Slack, Discord, generic JSON) complete the toolkit.
+
+The extension is thread-safe (ZTS) and supports PHP 7.0 through 8.7.</description>
+ <lead>
+  <name>Wieslaw Golec</name>
+  <user>wieslawgolec</user>
+  <email>wieslawgolec@crazysales.com.au</email>
+  <active>yes</active>
+ </lead>
+ <date>2026-12-31</date>
+ <time>00:00:00</time>
+ <version>
+  <release>0.0.5</release>
+  <api>0.0.5</api>
+ </version>
+ <stability>
+  <release>alpha</release>
+  <api>alpha</api>
+ </stability>
+ <license uri="https://opensource.org/licenses/MIT" filesource="LICENSE">MIT License</license>
+ <notes>
+- Optional PCRE2 (JIT) rule matching engine (auto-detected at configure
+  time, falls back to POSIX regexec; --enable-guard-pcre2 / --disable)
+- Structured JSON log lines (guard.log_format=json)
+- guard.include_filter: prefix/wrapper prefilter for the include hook
+- Shell normalization expands wildcard globs (/b?n/c?t) and decodes
+  inline base64 payloads piped through base64 -d
+- Offline rule tester CLI (guard.test_rule, cli/phpdbg only)
+- Notifier daemon: Slack, Discord and generic JSON webhooks alongside
+  WeCom; parses both the text and the JSON guard log format
+- PECL/PIE packaging (package.xml, composer.json)
+See CHANGELOG.md for the complete list.
+ </notes>
+ <contents>
+  <dir name="/">
+   <file name="config.m4" role="src" />
+   <file name="guard.c" role="src" />
+   <file name="guard_internal.h" role="src" />
+   <file name="guard_log.c" role="src" />
+   <file name="guard_log.h" role="src" />
+   <file name="guard_policy.c" role="src" />
+   <file name="guard_policy.h" role="src" />
+   <file name="guard_rules.c" role="src" />
+   <file name="guard_rules.h" role="src" />
+   <file name="guard-notifier.py" role="script" tasks:replace="from=&quot;@GUARD_VERSION@&quot; to=&quot;version&quot; type=&quot;package-info&quot;" />
+   <file name="notifier.env.example" role="data" />
+   <file name="README.md" role="doc" />
+   <file name="CHANGELOG.md" role="doc" />
+   <file name="SECURITY.md" role="doc" />
+   <file name="LICENSE" role="doc" />
+   <dir name="tests">
+    <file name="functional-suite.sh" role="test" />
+    <file name="test_notifier_unit.py" role="test" />
+    <file name="test_allowlist_invariant.php" role="test" />
+    <file name="test_backtrace_log.php" role="test" />
+    <file name="test_block_all.php" role="test" />
+    <file name="test_block_pattern.php" role="test" />
+    <file name="test_block_pattern_bypass.php" role="test" />
+    <file name="test_default_rules.php" role="test" />
+    <file name="test_disabled_mode.php" role="test" />
+    <file name="test_empty_rules_block.php" role="test" />
+    <file name="test_guard_list_fields.php" role="test" />
+    <file name="test_imap_open.php" role="test" />
+    <file name="test_include_filter.php" role="test" />
+    <file name="test_include_hook.php" role="test" />
+    <file name="test_log_escape.php" role="test" />
+    <file name="test_log_format_json.php" role="test" />
+    <file name="test_log_hit_classification.php" role="test" />
+    <file name="test_log_mode.php" role="test" />
+    <file name="test_mail_hooks.php" role="test" />
+    <file name="test_none_mode.php" role="test" />
+    <file name="test_policy.php" role="test" />
+    <file name="test_policy_mode_reset.php" role="test" />
+    <file name="test_proc_open_env.php" role="test" />
+    <file name="test_putenv_redact.php" role="test" />
+    <file name="test_reload.php" role="test" />
+    <file name="test_request_id.php" role="test" />
+    <file name="test_request_vars.php" role="test" />
+    <file name="test_rule_action_log.php" role="test" />
+    <file name="test_rules_ownership.php" role="test" />
+    <file name="test_rules_symlink.php" role="test" />
+    <file name="test_shell_normalize.php" role="test" />
+    <file name="test_syslog_channel.php" role="test" />
+   </dir>
+  </dir>
+ </contents>
+ <dependencies>
+  <required>
+   <php>
+    <min>7.0.0</min>
+   </php>
+   <pearinstaller>
+    <min>1.9.4</min>
+   </pearinstaller>
+  </required>
+ </dependencies>
+ <providesextension>guard</providesextension>
+ <extsrcrelease>
+  <configureoption default="yes" name="enable-guard" prompt="Enable php-guard support?"/>
+  <configureoption default="yes" name="enable-guard-pcre2" prompt="Use libpcre2-8 (JIT) for rule matching when available?"/>
+ </extsrcrelease>
+</package>

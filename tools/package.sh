@@ -316,6 +316,9 @@ if [[ "$SOURCE_MODE" -eq 1 ]]; then
   cp guard.c guard_log.c guard_policy.c guard_rules.c \
      guard_internal.h guard_log.h guard_policy.h guard_rules.h \
      config.m4 guard-notifier.py notifier.env.example "$SRC_STAGE/"
+  # PECL / PIE manifests, so the source tree can also be installed with
+  # `pecl install` / pickle / PIE.
+  cp package.xml composer.json "$SRC_STAGE/"
   cp -r packaging "$SRC_STAGE/"
   # Keep the packaging script itself so the source is self-contained
   mkdir -p "$SRC_STAGE/tools"

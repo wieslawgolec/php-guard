@@ -4,7 +4,7 @@
 
 #include "guard_internal.h"
 
-#define GUARD_VERSION "0.0.4-alpha"
+#define GUARD_VERSION "0.0.5-alpha"
 
 /* Stringify PHP_MAJOR_VERSION / PHP_MINOR_VERSION into "8.1" form */
 #define GUARD_STR_HELPER(x) #x

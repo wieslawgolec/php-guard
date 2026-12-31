@@ -46,6 +46,83 @@ All notable changes to php-guard are documented here. Format follows
   warning when the imap extension is present now asks for rules to cover
   the surface instead of calling it uncovered.
 
+- **Ubuntu 20.04 (focal) support: tests and packages for every PHP
+  version, with PHP built from source.** Nothing publishes PHP for
+  focal anymore — GitHub's `ubuntu-20.04` hosted runner image was
+  retired in 2025, `setup-php` dropped focal in v2.33.0, and the
+  ondrej/sury apt archives stopped publishing for focal in June 2025 —
+  so the focal CI rows run in `ubuntu:20.04` containers and build the
+  PHP themselves.  New `tools/build-php-source.sh`:
+  - resolves the latest patch release of each branch (7.0–8.6) from
+    php.net's release JSON, downloads the tarball and verifies its
+    sha256; PHP 8.7 comes from a git clone of master, bootstrapping
+    what a raw checkout needs but a release tarball ships (autoconf
+    ≥ 2.71 and re2c ≥ 1.0.3 are built from source into the prefix when
+    the system versions are too old — focal's autoconf 2.69 is, while
+    its re2c 1.3 suffices, so the focal rows apt-install it — and a
+    host PHP ≥ 8.1 for `gen_stub.php` is built with the script itself
+    when none is present, re-invoked through bash since the script is
+    not executable);
+  - installs into `/usr/local/php/<X.Y>[-zts]` and overrides the
+    extension directory to the Debian layout —
+    `/usr/lib/php/<ZEND_MODULE_API_NO>` (NTS) or `.../<ABI>-zts`
+    (ZTS), the ABI read from the extracted `Zend/zend_modules.h` — so
+    the produced `phpX.Y-guard` packages put `guard.so` exactly where
+    the 22.04/24.04/26.04 packages do, and where focal users' own
+    source builds (and Ubuntu's archive `php7.4`) look for it.  The
+    ZTS flag is picked per branch from `./configure --help`
+    (`--enable-maintainer-zts` for 7.x, `--enable-zts` for 8.0+), as is
+    `--without-pear`;
+  - leaves the source-built toolchain reusable: the focal CI rows put
+    the prefix's `deps/` autoconf (2.72) on PATH for the steps after the
+    build, because PHP 8.7's `phpize` template requires autoconf ≥ 2.71
+    to build `guard.so` and focal's 2.69 is too old for that too;
+  - installs `php.ini-production` as the active ini — a source build
+    without one displays errors on stdout, which leaks guard's
+    "cannot open log file" warning (the unwritable `/var/log` default)
+    into `php -S` responses and corrupts header-matching test bodies;
+    every distro PHP has an ini, now the source build does too;
+  - is idempotent and self-validating: a prefix holding the requested
+    version/threading/extension-dir/ini is reused untouched (how the CI
+    restores an `actions/cache`d build), and the build aborts unless
+    `php-config` reports the expected directory, `PHP_ZTS` matches,
+    and `posix`/`pcntl` — the extensions the suite exercises — are in
+    the build.  The rules-file `getline()` loop is reached during a
+    valgrind-covered reload as before.
+  `tests/php-source-helper.sh` checks all of this offline with stubbed
+  curl/git/make/php (argument validation, the idempotence gate, JSON
+  lookup, sha256-mismatch abort, per-branch flag assembly, the
+  EXTENSION_DIR override, the 8.7 toolchain checks and fallbacks).
+  `test.yml` gains a `test-focal` job — the full 7.0–8.7 × NTS/ZTS
+  matrix in `ubuntu:20.04` containers on focal's own gcc 9.3 /
+  glibc 2.31; `release-packages.yml` gains a `build-debs-focal` job
+  producing the `+ubuntu20.04` debs for every PHP version (same
+  `--source` build, `check-deb.sh` verification and tarball-rebuild
+  check as the hosted rows; artifacts merge into the release upload
+  automatically).  The hosted rows' "Install build dependencies" step
+  — restored unguarded a few commits ago — ran `apt-get` without
+  `sudo` and could never pass on a hosted runner; it now runs under
+  `sudo` and installs only what `tools/package.sh` actually needs
+  (`build-essential`, `ca-certificates`), while the unsudo'd variant
+  lives in the container rows where it was always meant to run.
+  Docs updated everywhere the release list appears: README,
+  APT-INSTALL (new "Ubuntu 20.04 specifics" section), and the
+  English/Polish/Chinese documentation.
+- **The functional suite and the valgrind check became scripts.** The
+  ~370-line inline test blocks in `test.yml` (syntax check + smoke +
+  all functional tests, and the valgrind memory check) are extracted
+  verbatim into `tests/functional-suite.sh` and `tests/memory-check.sh`
+  — one suite, called by every environment (hosted runner, focal
+  container, and `make test`-style local runs), so the Ubuntu 20.04
+  rows execute *exactly* the same code as the hosted rows instead of
+  a drifting copy.  The suite takes the path of the built `guard.so`,
+  picks `php` from `PATH`, and only uses `sudo` when unprivileged
+  (container rows run as root).  Extracting it surfaced two latent
+  races in the surrounding logic, both fixed in the new scripts: a
+  `php -m | grep -qx` SIGPIPE flake under `set -o pipefail` (the
+  module list is now captured first), and the `tests/*.php` tests that
+  never truncate their own log files — visible only when the suite
+  runs twice on one machine (CI always starts with a fresh `/tmp`).
 - **guard.c split into modules** (internal refactor, no behaviour change):
   `guard.c` keeps the module entry, INI table, hooks, `guard_check_block()`
   and request-id generation; `guard_log.c` holds escaping and the log
@@ -59,10 +136,11 @@ All notable changes to php-guard are documented here. Format follows
   prebuilt thread-safe build (the action.yml has no such *input* — a
   `zts:` input is silently ignored with a warning — the flag must be set
   via `env`), and those rows run the whole suite against the threaded
-  SAPI; a post-build `PHP_ZTS` assertion keeps the rows honest. Also drops
-  the dead "Install build dependencies (container rows)" step from
-  `release-packages.yml` (`matrix.container` does not exist, the step
-  could never run).
+  SAPI; a post-build `PHP_ZTS` assertion keeps the rows honest. The
+  "Install build dependencies (container rows)" step, whose `if:`
+  referenced a nonexistent `matrix.container` and could never run, is
+  superseded by the focal container rows described above (the hosted
+  rows keep a plain sudo'd dependency install).
 - **Request-id and log-sanitization hardening.**  The `request_id`
   fallback (only reachable when `getrandom(2)` *and* `/dev/urandom` both
   fail) no longer derives from `time() ^ rand()` — `rand()` is seeded

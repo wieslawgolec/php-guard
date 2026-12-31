@@ -97,7 +97,15 @@ php-guard 拦截以下内部函数：
 - **仓库 URL：** https://wieslawgolec.github.io/php-guard-apt
 - **签名密钥：** https://wieslawgolec.github.io/php-guard-apt/KEY.gpg
 - **包名：** `phpX.Y-guard`（例如 `php8.6-guard`）— 提供虚拟包 `php-guard`
-- 支持 Ubuntu：22.04 (`jammy`)、24.04 (`noble`)、26.04 (`resolute`)
+- 支持 Ubuntu：20.04 (`focal`)、22.04 (`jammy`)、24.04 (`noble`)、26.04 (`resolute`)
+
+> **Ubuntu 20.04 (focal)：** 目前已没有任何 apt 仓库为 focal 发布新版
+> PHP（ondrej/sury 仓库于 2025 年 6 月停止发布），因此 focal 软件包由
+> php-guard 仓库中的 `tools/build-php-source.sh` 从 php.net 官方源码
+> 构建。软件包依然把 `guard.so` 安装到与其他版本相同的
+> `/usr/lib/php/<ABI>/` 目录，因此可与 Ubuntu 官方源的 focal
+> `php7.4` 或任何从源码构建的 PHP 配合使用——详见
+> [APT-INSTALL.md](APT-INSTALL.md)。
 
 包由 `tools/package.sh` 生成（每个 PHP 版本一个二进制包）。无 `php-guard-common`。
 

@@ -329,6 +329,14 @@ if [[ "$SOURCE_MODE" -eq 1 ]]; then
   tar -C "$SRC_STAGE" -czf "$SRC_TAR" .
 
   # .dsc using Format: 3.0 (native) — one tarball, no debian.tar.xz
+  #
+  # The `Files:` field MUST carry MD5 digests: apt tooling builds the
+  # Sources index from it (dpkg-scansources rejects a sha256 there with
+  # "invalid line in md5 checksums string" and silently drops the source
+  # package).  The stronger sha256 travels alongside in the
+  # `Checksums-Sha256:` field, which dpkg-scansources copies into the
+  # Sources index as well — so both hashes are published for every
+  # source package.
   cat > "$SRC_DSC" <<EOF
 Format: 3.0 (native)
 Source: ${PKG_NAME}
@@ -340,6 +348,8 @@ Homepage: https://github.com/wieslawgolec/php-guard
 Standards-Version: 4.6.2
 Build-Depends: php${PHP_VER}-dev, build-essential
 Files:
+ $(md5sum "$SRC_TAR" | awk '{print $1}') $(stat -c%s "$SRC_TAR") ${SRC_BASE}.tar.gz
+Checksums-Sha256:
  $(sha256sum "$SRC_TAR" | awk '{print $1}') $(stat -c%s "$SRC_TAR") ${SRC_BASE}.tar.gz
 EOF
 

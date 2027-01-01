@@ -876,11 +876,22 @@ def tail_file(path: str, q: queue.Queue, stop: threading.Event,
 
 # How often the reader re-expands the PHPGUARD_LOG spec (picks up new files
 # matched by wildcard entries; also prunes files that stopped matching).
+# SIGUSR1 triggers the same re-scan immediately — logrotate can send it
+# (systemctl reload / kill -USR1) instead of waiting up to LOG_RESCAN_SECONDS
+# for a newly created file to be picked up.  Healthy tails are never
+# restarted: `tail -F` already follows rename/create rotation by name, so a
+# re-scan loses no events.
 LOG_RESCAN_SECONDS = 30.0
+
+rescan = threading.Event()   # set by SIGUSR1 / --rescan: re-expand now
+
+def request_rescan(*_):
+    rescan.set()
 
 def reader(q: queue.Queue, stop: threading.Event):
     """Supervisor: keeps one tail thread per log file in the expanded
-    PHPGUARD_LOG spec and re-expands it every LOG_RESCAN_SECONDS."""
+    PHPGUARD_LOG spec and re-expands it every LOG_RESCAN_SECONDS (or
+    immediately on SIGUSR1)."""
     active: dict = {}  # path -> (thread, remove-event, procbox)
     while not stop.is_set():
         wanted = set(expand_log_spec())
@@ -901,7 +912,9 @@ def reader(q: queue.Queue, stop: threading.Event):
             proc = procbox.get("proc")
             if proc is not None:
                 proc.terminate()   # unblock readline; the thread exits
-        stop.wait(LOG_RESCAN_SECONDS)
+        # Sleep until the periodic tick or a SIGUSR1-triggered re-scan.
+        rescan.wait(LOG_RESCAN_SECONDS)
+        rescan.clear()
 
 def dedup_key(e: Event):
     return (e.func, e.ip, md_escape(e.rule), e.action)
@@ -918,6 +931,10 @@ def main():
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT,  lambda *_: stop.set())
+    # Log-rotation signal: re-expand the PHPGUARD_LOG spec right away
+    # (picks up newly created wildcard files, prunes removed ones).
+    # Tails themselves keep running — `tail -F` follows rotation by name.
+    signal.signal(signal.SIGUSR1, request_rescan)
 
     q: queue.Queue = queue.Queue(maxsize=10000)
     threading.Thread(target=reader, args=(q, stop), daemon=True).start()

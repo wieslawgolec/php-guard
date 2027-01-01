@@ -118,6 +118,35 @@ All notable changes to php-guard are documented here. Format follows
   also parses `guard.log_format=json` lines.  Adding formatters costs
   the PHP request nothing — the daemon tails the log asynchronously.
 
+- **`guard.incoming_request_id_header` — proxy/APM correlation.**  Set
+  to an HTTP header name (e.g. `X-Request-ID`) and the header's value
+  becomes the `request_id` of every guard log line of the request, so a
+  BLOCK event carries the exact correlation key the reverse proxy, CDN
+  or APM already recorded.  The value is used verbatim only when it is
+  printable ASCII free of log-line separators and at most 128 bytes;
+  anything else falls back to the generated id.  `PHP_INI_SYSTEM`,
+  off by default.
+
+- **Buffered LOG writes (`guard.log_buffer`, `guard.log_buffer_size`).**
+  LOG lines are appended to a request-scoped buffer — no mutex, no
+  `flock`, no `fflush` per event — and written with a single `fwrite`
+  at request end, before the next synchronous (BLOCK/ALLOW) line, or
+  when the 64 KiB cap is reached.  The file stays in chronological
+  order; BLOCK evidence is never buffered, so a crash or `kill` cannot
+  lose it; `guard.log_buffer=0` restores the historic per-line writes.
+  The text line builder was unified with the JSON builder into one
+  `smart_str` (byte-identical output), so both formats share the same
+  buffered path.
+
+- **Notifier log-rotation signal.**  The daemon installs a `SIGUSR1`
+  handler that re-expands the `PHPGUARD_LOG` spec immediately (normally
+  every 30 s for wildcard entries): newly created files are tailed at
+  once, removed ones pruned.  Healthy tails are not restarted —
+  `tail -F` already follows rename/create rotation by name, so no
+  events are lost mid-rotation.  The shipped systemd unit gains
+  `ExecReload=/bin/kill -USR1 $MAINPID`, so a logrotate `postrotate`
+  hook can simply `systemctl reload php<ver>-guard-webhook-notifier`.
+
 - **PECL / PIE packaging (`package.xml`, `composer.json`).**  The
   extension can now be installed with `pecl install guard` / pickle, or
   with PIE (`composer require wieslawgolec/php-guard --binary`), using
@@ -160,6 +189,14 @@ All notable changes to php-guard are documented here. Format follows
   `install-notifier.sh remove` also cleans up a leftover legacy unit.
   The `--check`/`--test` service-name hints (`SERVICE_NAME`) and the
   documentation (EN/PL/ZH, README, APT-INSTALL) use the new name.
+
+- **Lazy `request_id`.**  The id is no longer generated in `RINIT`:
+  the log writer builds it on the first logged event of the request
+  (`guard_ensure_request_id()`), so a request that never triggers a
+  hooked function pays no `getrandom()` draw, no `clock_gettime()` and
+  no formatting.  `$_SERVER` request context was already resolved
+  lazily per logged event; together, a clean HTTP request now costs
+  guard exactly nothing.
 
 - **README restructured as an onboarding guide.**  Badges, a 30-second
   quick start (install → verify with `php -m | grep guard` → first

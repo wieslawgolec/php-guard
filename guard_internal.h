@@ -247,6 +247,14 @@ ZEND_BEGIN_MODULE_GLOBALS(guard)
                                      * tester at CLI startup and stop       */
     char        *test_rule_file;   /* guard.test_rule_file: file context for
                                      * the tester (file= rule conditions)   */
+    char        *incoming_request_id_header;
+                                   /* guard.incoming_request_id_header: HTTP
+                                     * header that carries a proxy/APM request
+                                     * id ("X-Request-ID"); "" = generate    */
+    zend_bool    log_buffer;       /* buffer LOG lines, flush at request end */
+    zend_long    log_buffer_size;  /* flush cap for the LOG buffer (bytes)  */
+    smart_str    log_buf;          /* request-scoped LOG line buffer (owned;
+                                     * flushed by guard_flush_log_buffer()) */
     zend_long    log_lines_this_request;
     zend_bool    log_limit_reached;
     zend_string *request_id;
@@ -271,6 +279,20 @@ ZEND_EXTERN_MODULE_GLOBALS(guard)
  * INI handler in guard.c and by the directory-policy parser in
  * guard_policy.c so both accept the same vocabulary. */
 zend_long guard_mode_from_string(const char *v);
+
+/* Lazily build GUARD_G(request_id) on the first logged event (declared in
+ * guard.c).  Clean requests that never trigger a hooked function never pay
+ * for the id: no getrandom() call, no clock_gettime(), no formatting.
+ * When guard.incoming_request_id_header is configured and the header is
+ * present and safe, its value becomes the request_id verbatim. */
+void guard_ensure_request_id(void);
+
+/* Write out the request-scoped LOG line buffer (declared in guard_log.c).
+ * Called by the log writer before every synchronous (non-buffered) line so
+ * the file keeps chronological order, when the buffer cap is reached, and
+ * once in RINIT/RSHUTDOWN.  BLOCK / ALLOW / TRUNCATED lines are never
+ * buffered. */
+void guard_flush_log_buffer(void);
 
 #include "guard_log.h"
 #include "guard_policy.h"

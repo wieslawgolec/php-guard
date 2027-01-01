@@ -93,6 +93,10 @@ PHP_GINIT_FUNCTION(guard)
     guard_globals->include_filter   = "";
     guard_globals->test_rule        = "";
     guard_globals->test_rule_file   = "";
+    guard_globals->incoming_request_id_header = "";
+    guard_globals->log_buffer       = 1;     /* buffer LOG lines by default */
+    guard_globals->log_buffer_size  = 65536; /* 64 KiB flush cap            */
+    memset(&guard_globals->log_buf, 0, sizeof(smart_str));
     guard_globals->log_lines_this_request = 0;
     guard_globals->log_limit_reached = 0;
     guard_globals->request_id     = NULL;
@@ -232,6 +236,33 @@ PHP_INI_BEGIN()
     STD_PHP_INI_ENTRY("guard.test_rule_file", "",
                       PHP_INI_SYSTEM, OnUpdateString,
                       test_rule_file, zend_guard_globals, guard_globals)
+    /* Optional proxy/APM correlation: when set (e.g. "X-Request-ID"),
+     * the value of that HTTP header becomes the request_id of every log
+     * line of the request — linking BLOCK events to Nginx/CDN request
+     * ids and APM traces.  The value is used verbatim only when it is
+     * printable, free of separators that could break the log line, and
+     * at most 128 bytes; anything else falls back to the internal
+     * generator.  Empty (default) always generates. */
+    STD_PHP_INI_ENTRY("guard.incoming_request_id_header", "",
+                      PHP_INI_SYSTEM, OnUpdateString,
+                      incoming_request_id_header,
+                      zend_guard_globals, guard_globals)
+    /* Zero-overhead logging: buffer LOG lines in a request-scoped buffer
+     * and write them once (RSHUTDOWN, buffer cap, or before the next
+     * synchronous line) instead of paying lock/flock/fflush per event.
+     * BLOCK and ALLOW lines are never buffered — forensic evidence is
+     * written the moment it is produced. */
+    STD_PHP_INI_ENTRY("guard.log_buffer", "1",
+                      PHP_INI_SYSTEM, OnUpdateBool,
+                      log_buffer, zend_guard_globals, guard_globals)
+    /* Flush cap for the LOG line buffer: when the buffered bytes exceed
+     * this size, the buffer is written out immediately (bounds the
+     * memory a single request can pin in the worst LOG flood, on top of
+     * guard.max_log_lines_per_request).  0 disables the cap — the buffer
+     * is then flushed only at request end / before a synchronous line. */
+    STD_PHP_INI_ENTRY("guard.log_buffer_size", "65536",
+                      PHP_INI_SYSTEM, OnUpdateLong,
+                      log_buffer_size, zend_guard_globals, guard_globals)
 PHP_INI_END()
 
 static int guard_random_bytes(void *buf, size_t len)
@@ -412,6 +443,114 @@ static void guard_generate_request_id(void)
         zend_string_release(GUARD_G(request_id));
     }
     GUARD_G(request_id) = zend_string_init(buf, n > 0 ? (size_t)n : 0, 0);
+}
+
+/* guard.incoming_request_id_header — the _SERVER key for an HTTP header
+ * name ("X-Request-ID" → "HTTP_X_REQUEST_ID"), PHP-FPM style.  Returns 0
+ * and leaves key untouched when the setting is not a usable header name. */
+static size_t guard_incoming_header_key(const char *hdr, char *key,
+                                        size_t key_size)
+{
+    size_t n = 0;
+    key[n++] = 'H';
+    key[n++] = 'T';
+    key[n++] = 'T';
+    key[n++] = 'P';
+    key[n++] = '_';
+    for (const char *p = hdr; *p; p++) {
+        char c = *p;
+        if (c == '-') {
+            c = '_';
+        } else if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                     (c >= '0' && c <= '9'))) {
+            return 0;   /* not a plain header name — refuse */
+        }
+        if (c >= 'a' && c <= 'z') {
+            c = (char)(c - 'a' + 'A');
+        }
+        if (n + 1 >= key_size) {
+            return 0;
+        }
+        key[n++] = c;
+    }
+    key[n] = '\0';
+    return n;
+}
+
+/* Validate a proxy-supplied request id: printable ASCII only, none of the
+ * characters that could break the log line (the text format writes the
+ * request_id unescaped), no internal whitespace, bounded length.  Returns
+ * a new zend_string or NULL (caller falls back to the generator). */
+static zend_string *guard_incoming_request_id(const char *hdr)
+{
+    char key[160];
+    size_t key_len = guard_incoming_header_key(hdr, key, sizeof(key));
+    if (key_len == 0) {
+        return NULL;
+    }
+
+    zval *server = &PG(http_globals)[TRACK_VARS_SERVER];
+    if (Z_TYPE_P(server) != IS_ARRAY) {
+        /* CLI or a SAPI/script that has not materialized the jumbo
+         * entry: fall back to the symbol table like guard_log.c does. */
+        zval *sym = zend_hash_str_find(&EG(symbol_table), "_SERVER",
+                                       sizeof("_SERVER") - 1);
+        if (sym && Z_TYPE_P(sym) == IS_ARRAY) {
+            server = sym;
+        } else {
+            return NULL;
+        }
+    }
+
+    zval *v = zend_hash_str_find(Z_ARRVAL_P(server), key, key_len);
+    if (!v || Z_TYPE_P(v) != IS_STRING) {
+        return NULL;
+    }
+
+    const char *s   = Z_STRVAL_P(v);
+    size_t      len = Z_STRLEN_P(v);
+    /* Trim surrounding whitespace; proxies occasionally pad. */
+    while (len > 0 && (s[0] == ' ' || s[0] == '\t')) { s++; len--; }
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t')) { len--; }
+
+    if (len == 0 || len > 128) {
+        return NULL;
+    }
+    for (size_t i = 0; i < len; i++) {
+        char c = s[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || c == '.' || c == '_' ||
+              c == '-' || c == ':')) {
+            return NULL;
+        }
+    }
+    return zend_string_init(s, len, 0);
+}
+
+/* Lazy request_id: built on the first logged event, not in RINIT — a
+ * request that never triggers a hooked function never pays for the
+ * getrandom() draw, the clock read or the formatting.  guard.log_buffer
+ * interacts with this by design: buffered LOG lines are built by the
+ * writer, which calls this before it touches the id. */
+void guard_ensure_request_id(void)
+{
+    if (GUARD_G(request_id)) {
+        return;
+    }
+
+    /* Proxy/APM correlation first: a configured incoming header wins over
+     * the generated id, so the guard line carries the exact same
+     * correlation key the reverse proxy and the APM recorded. */
+    const char *hdr = GUARD_G(incoming_request_id_header);
+    if (hdr && *hdr) {
+        zend_string *incoming = guard_incoming_request_id(hdr);
+        if (incoming) {
+            GUARD_G(request_id) = incoming;
+            return;
+        }
+    }
+
+    guard_generate_request_id();
 }
 
 zend_long guard_mode_from_string(const char *v)
@@ -2242,7 +2381,13 @@ PHP_RINIT_FUNCTION(guard)
     GUARD_G(hdr_blob)  = NULL;
     GUARD_G(hdr_map)   = NULL;
 
-    guard_generate_request_id();
+    /* Lazy request_id: NOT generated here.  A request that never triggers
+     * a hooked function (the overwhelming majority) must pay nothing —
+     * no getrandom() draw, no clock_gettime(), no formatting.  The log
+     * writer builds the id on its first use via guard_ensure_request_id().
+     * Flush any residue a previous request may have left (only possible
+     * when its RSHUTDOWN was skipped), so this request starts clean. */
+    guard_flush_log_buffer();
 
     /* Auto-reload when rules or whitelist file mtime changes */
     struct stat st;
@@ -2301,6 +2446,12 @@ PHP_RINIT_FUNCTION(guard)
 
 PHP_RSHUTDOWN_FUNCTION(guard)
 {
+    /* Write the buffered LOG lines before anything is torn down — this
+     * is the normal flush point for guard.log_buffer=1.  BLOCK / ALLOW
+     * lines were already written synchronously when they happened, so
+     * forensic evidence never depends on this call. */
+    guard_flush_log_buffer();
+
     if (GUARD_G(request_id)) {
         zend_string_release(GUARD_G(request_id));
         GUARD_G(request_id) = NULL;

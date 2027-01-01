@@ -220,6 +220,9 @@ guard.log_channel=file
 guard.log_format=text
 guard.include_filter=
 guard.test_rule=
+guard.incoming_request_id_header=
+guard.log_buffer=1
+guard.log_buffer_size=65536
 ```
 
 Wszystkie ustawienia są `PHP_INI_SYSTEM`. Nadpisania per katalog realizowane przez polityki.
@@ -247,6 +250,9 @@ Domyślne wartości:
 - `guard.log_format` → `text` (historyczny format pipe/tab; `json` zapisuje jeden obiekt JSON na linię — patrz Format logu)
 - `guard.include_filter` → puste (wyłączone; lista prefiksów ścieżek po przecinku — plus specjalny wpis `://` oznaczający „dowolny stream wrapper" — zawężająca hook widoczności `guard.include_hook` do interesujących include, np. `/tmp/,/dev/shm,php://,://`)
 - `guard.test_rule` → puste (wyłączone; tylko CLI/phpdbg — offline tester reguł, patrz niżej)
+- `guard.incoming_request_id_header` → puste (wyłączone; gdy ustawione na nazwę nagłówka HTTP, np. `X-Request-ID`, wartość tego nagłówka staje się `request_id` każdej linii logu guard w żądaniu — korelacja z proxy/APM; fallback do generowanego id, gdy nagłówek jest nieobecny lub niebezpieczny)
+- `guard.log_buffer` → `1` (włączone; linie LOG są buforowane per żądanie i zapisywane jednym batchem — patrz Format logu; `0` zapisuje każdą linię synchronicznie)
+- `guard.log_buffer_size` → `65536` (64 KiB; bufor LOG jest natychmiast zapisywany, gdy przekroczy tę liczbę bajtów, `0` wyłącza limit)
 
 `guard.empty_rules_action` kontroluje, co się dzieje w trybie `block_pattern`, gdy nie załadowano użytecznych reguł (**domyślnie `block`** — fail-closed):
 
@@ -310,6 +316,12 @@ php tools/test-rule.php --func=exec --args="c'u'rl http://10.0.0.1/x" \
 ```
 
 Cytuj wartość (`-d 'guard.test_rule="…"'`), gdy zawiera `|` lub `&` — PHP parsuje niecytowane wartości `-d` jako wyrażenia INI. Na web SAPI ustawienie jest odrzucane z ostrzeżeniem startowym i całkowicie ignorowane, więc zabłąkany wpis w `php.ini` nigdy nie wyłączy guarda na produkcyjnej puli.
+
+`guard.incoming_request_id_header` — opcjonalna korelacja z proxy/APM. Ustawiona na nazwę nagłówka HTTP (np. `X-Request-ID`), guard szuka nagłówka w `$_SERVER` (`HTTP_X_REQUEST_ID`) w momencie budowy pierwszej linii logu żądania i używa jego wartości jako `request_id` każdej linii żądania — zdarzenie BLOCK niesie więc dokładnie ten klucz korelacyjny, który reverse proxy, CDN czy APM już zarejestrowały. Wartość jest używana verbatim tylko wtedy, gdy to printowalny ASCII bez białych znaków i separatorów linii logu (`|`, tabulatory, cudzysłowy, backslashe) i ma co najwyżej 128 bajtów; cokolwiek innego (brak nagłówka, puste, binarne, za długie) wraca do wewnętrznie generowanego id. `PHP_INI_SYSTEM`, domyślnie puste.
+
+`guard.log_buffer` — buforowanie linii LOG per żądanie (domyślnie włączone). Linie LOG trafiają do bufora per żądanie zamiast być zapisywane pojedynczo; bufor jest zapisywany (a) raz przy zamknięciu żądania, (b) przed każdą linią synchroniczną — `BLOCK`/`ALLOW`/`TRUNCATED` — więc plik zachowuje porządek chronologiczny, oraz (c) gdy bufor przekroczy `guard.log_buffer_size`. Żądania, które tylko LOGują, nie płacą żadnych syscalli zapisu podczas działania, a linie LOG długiego żądania lądują jednym batchem. Dowody BLOCK nigdy nie są buforowane — crash lub `kill` nie może ich stracić. `guard.log_buffer=0` przywraca historyczne zachowanie zapisu per linia. Kanał syslog (tylko zdarzenia BLOCK) pozostaje bez wpływu.
+
+`guard.log_buffer_size` — limit zapisu bufora LOG w bajtach (domyślnie 65536 = 64 KiB): gdy zbuforowane bajty przekroczą ten rozmiar, bufor jest zapisywany natychmiast. Ogranicza to pamięć, jaką jedno żądanie może zająć przy floodzie LOG, na dodatek do `guard.max_log_lines_per_request`. `0` wyłącza limit (zapis tylko na koniec żądania / przed linią synchroniczną).
 
 ## Polityki katalogów
 
@@ -464,6 +476,10 @@ W trybie `mode=log` pole `rule` również jest klasyfikowane: whitelist i reguł
 
 Znaczniki czasu są w ISO-8601 UTC z precyzją do milisekund (`2026-12-24T15:00:00.123Z`), dzięki czemu linie guard jednoznacznie korelują z logami dostępu, journald i notifierem, a serje w obrębie jednej sekundy pozostają uporządkowane.
 
+### Buforowane zapisy LOG (guard.log_buffer)
+
+Przy `guard.log_buffer=1` (domyślnie) linie LOG są **buforowane per żądanie** i trafiają do pliku jednym batchem — na koniec żądania, gdy bufor przekroczy `guard.log_buffer_size`, lub tuż przed następną linią synchroniczną. Linie `BLOCK`, `ALLOW` i `TRUNCATED` są zawsze zapisywane synchronicznie w momencie powstania, a przed nimi wykonywany jest zapis bufora, więc plik zachowuje porządek chronologiczny. Operatorzy oglądający log przez `tail -f` powinni spodziewać się linii LOG długiego żądania dopiero po jego zakończeniu; fail2ban pozostaje bez wpływu (dopasowuje tylko linie `| BLOCK |`, które są synchroniczne), a notifier i tak tailuje asynchronicznie. request_id, kontekst IP/host/URI i znaczniki czasu wewnątrz każdej linii pozostają bez zmian — przesuwa się tylko moment zapisu. Rewalidacja strumienia po stronie C (kontrola dev/inode co najwyżej raz na sekundę) wykonuje się w momencie zapisu bufora, więc rotacja w trakcie długiego żądania jest wykrywana tak samo.
+
 ### Przechwycenie zmiennych żądania (linie BLOCK)
 
 Z `guard.log_request_vars=1` linie BLOCK niosą końcowe pole z ograniczonym renderowaniem superglobalnych zmiennych żądania — miejsca, gdzie zwykle żyje payload exploita (`?cmd=`, body POST żądania webshella):
@@ -614,6 +630,7 @@ After=network.target
 Type=simple
 EnvironmentFile=-/etc/php-guard/8.6/notifier.env
 ExecStart=/usr/bin/python3 /etc/php-guard/8.6/guard-notifier.py
+ExecReload=/bin/kill -USR1 $MAINPID
 Restart=always
 RestartSec=5
 RestartPreventExitStatus=2
@@ -702,6 +719,8 @@ Nowe limity dodają porównanie i `fstat()` — pomijalne lokalnie.
 
 Strumień logu jest cache'owany per ścieżka (otwierany raz, `flock` + `fflush` per linia) zamiast open/`fstat`/close per linia: ~2–3 syscalls mniej na logowane wywołanie, co ma znaczenie dokładnie w scenariuszu floodu, przed którym bronią te limity. Rotacja jest wykrywana automatycznie w ~1 s: styl `create` (nowy inode) ponownie otwiera strumień, `copytruncate` wznawia po sprawdzeniu rozmiaru per zapis. Linie zapisane między rename a kolejną rewalidacją lądują w już zrotowanym pliku (dane zachowane, w starym pliku).
 
+Zapisy LOG są batchowane: przy `guard.log_buffer=1` (domyślnie) linia LOG trafia do bufora per żądanie — bez muteksa, bez `flock`, bez `fflush` per zdarzenie — a bufor jest zapisywany jednym `fwrite` na koniec żądania, przed następną linią synchroniczną (BLOCK/ALLOW) lub po przekroczeniu limitu 64 KiB (`guard.log_buffer_size`). Linie BLOCK/ALLOW zachowują ścieżkę synchroniczną (blokada + `flock` + `fflush`) dokładnie jak wcześniej, a `guard.log_buffer=0` przywraca zapisy per linia. W trybie `log` pod floodem usuwa to większość kosztu syscalli per zdarzenie, zachowując porządek chronologiczny pliku.
+
 ## Uwagi dotyczące bezpieczeństwa
 
 ### php-guard nie jest sandboxem
@@ -761,6 +780,8 @@ Rozszerzenie nie rotuje `guard.log_file` ani `guard.allow_log_file`. Umieść je
 Strumień logu jest trzymany otwarty między żądaniami i rewalidowany względem tożsamości ścieżki logu (dev/inode) co najwyżej raz na sekundę, więc `logrotate` z `create` jest wykrywany w ~1 s, a `copytruncate` natychmiast. Przeładowanie `postrotate` nie jest więc już wymagane dla poprawności — tylko do ponownego otwarcia po zewnętrznych zmianach uprawnień.
 
 Paczka Ubuntu dostarcza przykładowy snippet `/etc/logrotate.d/php<wersja>-guard` (codziennie, zachowaj 14, kompresja, `delaycompress`); odkomentuj hook przeładowania `postrotate`, jeśli używasz PHP-FPM.
+
+Notifier śledzi rotację sam: każdy wpis `PHPGUARD_LOG` jest tailowany przez `tail -F`, który po rename/create ponownie otwiera ścieżkę po nazwie, więc żadne zdarzenia nie są tracone w trakcie rotacji. `kill -USR1` (lub `systemctl reload php<wersja>-guard-webhook-notifier` — jednostka ma `ExecReload` dokładnie w tym celu) prosi demona o **natychmiastowy re-scan** specyfikacji logów zamiast czekania do 30 s na plik z wildcarda; działające taili nie są restartowane, więc nic nie jest czytane ponownie ani duplikowane.
 
 `guard.max_log_size` zatrzymuje zapisy gdy plik przekroczy skonfigurowany rozmiar — to zawór bezpieczeństwa, nie zamiennik rotacji. Po przekroczeniu progu rozszerzenie pomija dalsze zapisy do tej ścieżki do czasu rotacji lub obcięcia pliku.
 
@@ -840,7 +861,9 @@ Backtrace ograniczony do 5 klatek i ignoruje argumenty. Służy do identyfikacji
 
 ### Unikalność `request_id`
 
-`request_id` generowane w RINIT jako `<boot16>-<rnd16>-<pid>-<nanosekundy>-<licznik>`: pierwsze 16 znaków hex `/proc/sys/kernel/random/boot_id` (unikalne per host-boot), 64 świeże losowe bity z `getrandom(2)` (z fallbackiem na `/dev/urandom`), pid, znacznik czasu w nanosekundach i licznik per proces. Segment boot gwarantuje unikalność między hostami i bootami nawet na degradowanym fallbacku (ten sam pid w tej samej sekundzie na dwóch hostach inaczej by kolidował).
+`request_id` jest generowany **leniwie, przy pierwszym logowanym zdarzeniu żądania** (nie w `RINIT`) — żądanie, które nigdy nie wywoła hookowanej funkcji, nie płaci za losowanie entropii, odczyt zegara ani formatowanie. Przy ustawionym `guard.incoming_request_id_header` i obecnym nagłówku wartość od proxy zastępuje generowane id (walidowana do printowalnego ASCII bez separatorów linii logu, maks. 128 bajtów, więc klient nie może sfałszować ani rozdzielić linii guard); w przeciwnym razie obowiązuje format poniżej.
+
+Generowane id to `<boot16>-<rnd16>-<pid>-<nanosekundy>-<licznik>`: pierwsze 16 znaków hex `/proc/sys/kernel/random/boot_id` (unikalne per host-boot), 64 świeże losowe bity z `getrandom(2)` (z fallbackiem na `/dev/urandom`), pid, znacznik czasu w nanosekundach i licznik per proces. Segment boot gwarantuje unikalność między hostami i bootami nawet na degradowanym fallbacku (ten sam pid w tej samej sekundzie na dwóch hostach inaczej by kolidował).
 
 Fallback jest osiągalny tylko wtedy, gdy zawodzą zarówno `getrandom(2)`, jak i `/dev/urandom` — w praktyce uszkodzony host. W takim przypadku losowy segment miesza czas, pid, adres na stosie (losowany przez ASLR) i `rand()` zamiast poprzedniego `time() ^ rand()` (gdzie `rand()` jest na glibc inicjowany stałą i trywialnie odgadnięty), a rozszerzenie emituje jednorazowe `E_WARNING` („request_id entropy degraded … falling back to weak sources"), aby uszkodzony proces był widoczny. Fallback nadal nie jest kryptograficzny: na tej ścieżce traktuj `request_id` jako pomoc korelacji, nie globalnie unikalny klucz główny, i nigdy jako token bezpieczeństwa.
 
@@ -863,7 +886,11 @@ Sam skrypt główny jest kompilowany przez ten sam hook: z `guard.include_hook=1
 
 - Whitelist ma pierwszeństwo przed blacklistą.
 - Tabela haszowa budowana od 200 reguł; reguły `*` (dowolna funkcja) trzymane są na liście pobocznej przeszukiwanej po lookupie haszowym, zamiast wyłączać indeks.
-- `request_id` generowane w RINIT jako `<boot16>-<rnd16>-<pid>-<ns>-<licznik>` (prefiks boot_id + 64 losowe bity przez `getrandom(2)`/`/dev/urandom`; słaby fallback miesza pid, adres na stosie i `rand()` oraz raz ostrzega) i zwalniane w RSHUTDOWN.
+- `request_id` generowane leniwie przy pierwszym logowanym zdarzeniu (nie w RINIT) jako `<boot16>-<rnd16>-<pid>-<ns>-<licznik>` (prefiks boot_id + 64 losowe bity przez `getrandom(2)`/`/dev/urandom`; słaby fallback miesza pid, adres na stosie i `rand()` oraz raz ostrzega) i zwalniane w RSHUTDOWN. Ustawiony `guard.incoming_request_id_header` zastępuje je wartością od proxy/APM (ściśle walidowaną).
+- Kontekst żądania (wartości `$_SERVER`) jest rozwiązywany leniwie per logowane zdarzenie (`ensure_server_loaded()`); żądanie bez hookowanych wywołań i linii logu nie dotyka żadnej superglobalnej ani źródła entropii.
+- Dispatch hooków to bezpośrednia podmiana `zif_handler` instalowana w MINIT (`zend_compile_string`/`zend_compile_file` również podmieniane przez wskaźnik) — bez nadpisania `zend_execute_ex`, więc optymalizacje Zend VM/JIT pozostają włączone.
+- Polityki katalogów są rozwiązywane raz na żądanie w `RINIT` do globali modułu (`guard.mode`, `guard.allow_log_file`); hookowane wywołania czytają je przez zwykłe odczyty globali — nie ma per-wywołaniowego przechodzenia prefiksów ani czegoś do cache'owania.
+- Linie LOG są buforowane per żądanie (`guard.log_buffer`, limit 64 KiB) i zapisywane jednym batchem; BLOCK/ALLOW/TRUNCATED pozostają synchroniczne.
 - Nagłówki HTTP są cache'owane per żądanie: cache budowany jest leniwie przy pierwszej ewaluacji warunku `header`/`user_agent` żądania i zwalniany w RSHUTDOWN; żądania, których reguły nie potrzebują nagłówków, nigdy go nie budują.
 - Znaki specjalne w argumentach i regułach escapowane przed logowaniem (każdy znak kontrolny C0 i DEL jako `\xNN`).
 - Wywołania funkcji procesowych są dopasowywane dwukrotnie (surowy i shell-normalizowany string argumentów) tylko w trybie `block_pattern`; w `log`/`block_all` znormalizowana kopia nie jest używana i przebieg jest pomijany. Oba przebiegi są ograniczone przez `guard.max_arg_length`.

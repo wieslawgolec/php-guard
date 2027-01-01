@@ -31,6 +31,12 @@ Type=simple
 # stopped.
 EnvironmentFile=-/etc/php-guard/@PHP_VER@/notifier.env
 ExecStart=/usr/bin/python3 /etc/php-guard/@PHP_VER@/guard-notifier.py
+# `systemctl reload` (e.g. from a logrotate postrotate hook) asks the
+# daemon for an immediate re-scan of the PHPGUARD_LOG spec (SIGUSR1):
+# newly created wildcard files are tailed at once, removed ones pruned.
+# Healthy tails are not restarted — `tail -F` follows rotation by name,
+# so no events are lost mid-rotation.
+ExecReload=/bin/kill -USR1 $MAINPID
 Restart=always
 RestartSec=5
 # Exit code 2 = configuration error (notifier not configured / invalid

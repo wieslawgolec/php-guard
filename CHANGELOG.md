@@ -127,16 +127,22 @@ All notable changes to php-guard are documented here. Format follows
   anything else falls back to the generated id.  `PHP_INI_SYSTEM`,
   off by default.
 
-- **Buffered LOG writes (`guard.log_buffer`, `guard.log_buffer_size`).**
-  LOG lines are appended to a request-scoped buffer — no mutex, no
-  `flock`, no `fflush` per event — and written with a single `fwrite`
-  at request end, before the next synchronous (BLOCK/ALLOW) line, or
-  when the 64 KiB cap is reached.  The file stays in chronological
-  order; BLOCK evidence is never buffered, so a crash or `kill` cannot
-  lose it; `guard.log_buffer=0` restores the historic per-line writes.
-  The text line builder was unified with the JSON builder into one
-  `smart_str` (byte-identical output), so both formats share the same
-  buffered path.
+- **Buffered LOG writes (`guard.log_buffer`, `guard.log_buffer_size`) —
+  opt-in, off by default.**  When enabled, LOG lines are appended to a
+  request-scoped buffer — no mutex, no `flock`, no `fflush` per event —
+  and written with a single `fwrite` at request end, before the next
+  synchronous (BLOCK/ALLOW) line, or when the 64 KiB cap is reached.
+  The file stays in chronological order; BLOCK evidence is never
+  buffered, so a crash or `kill` cannot lose it.  Off by default
+  because the default mode is `log`: an audit row must reach the file
+  when the event happens and survive a request that is killed without
+  a shutdown (PHP-FPM's `request_terminate_timeout` sends SIGTERM), so
+  `guard.log_buffer=0` keeps the historic per-line writes; enable it
+  for LOG floods.  The text line builder was unified with the JSON
+  builder into one `smart_str` (byte-identical output), so both formats
+  share the same write path.  Covered by `tests/test_log_buffer.php`
+  (buffered-until-request-end, flush cap, ordering before a
+  synchronous line, rotation at flush, JSON lines).
 
 - **Notifier log-rotation signal.**  The daemon installs a `SIGUSR1`
   handler that re-expands the `PHPGUARD_LOG` spec immediately (normally

@@ -223,7 +223,7 @@ guard.log_format=text
 guard.include_filter=
 guard.test_rule=
 guard.incoming_request_id_header=
-guard.log_buffer=1
+guard.log_buffer=0
 guard.log_buffer_size=65536
 ```
 
@@ -253,7 +253,7 @@ Default values:
 - `guard.include_filter` → empty (off; a comma-separated list of path prefixes — plus the special `://` entry for "any stream wrapper" — that narrows the `guard.include_hook` visibility hook to interesting includes only, e.g. `/tmp/,/dev/shm,php://,://`)
 - `guard.test_rule` → empty (off; CLI/phpdbg only — the offline rule tester, see below)
 - `guard.incoming_request_id_header` → empty (off; when set to an HTTP header name such as `X-Request-ID`, the header's value becomes the `request_id` of every guard log line of the request — proxy/APM correlation; falls back to the generated id when the header is missing or unsafe)
-- `guard.log_buffer` → `1` (on; LOG lines are buffered per request and written in one batch — see Log Format; `0` writes every line synchronously)
+- `guard.log_buffer` → `0` (off; every line is written synchronously; `1` buffers LOG lines per request and writes them in one batch — see Log Format)
 - `guard.log_buffer_size` → `65536` (64 KiB; the LOG buffer is flushed immediately when it exceeds this many bytes, `0` disables the cap)
 
 `guard.empty_rules_action` controls what happens in `block_pattern` mode when no usable rules are loaded:
@@ -323,7 +323,7 @@ Quote the value (`-d 'guard.test_rule="…"'`) when it contains `|` or `&` — P
 
 `guard.incoming_request_id_header` — optional proxy/APM correlation. When set to an HTTP header name (e.g. `X-Request-ID`), guard looks the header up in `$_SERVER` (`HTTP_X_REQUEST_ID`) at the moment the first log line of the request is built and uses its value as the `request_id` of every line of the request — so a BLOCK event carries the exact correlation key the reverse proxy, CDN or APM already recorded, and `guard` rows join distributed traces without a lookup table. The value is used verbatim only when it is printable ASCII without whitespace or log-line separators (`|`, tabs, quotes, backslashes) and at most 128 bytes; anything else (missing header, empty, binary, overlong) falls back to the internally generated id. `PHP_INI_SYSTEM`, empty by default.
 
-`guard.log_buffer` — request-scoped LOG line buffering (default on). LOG lines are appended to a per-request buffer instead of being written one by one; the buffer is flushed (a) once at request shutdown, (b) before every synchronous line — `BLOCK`/`ALLOW`/`TRUNCATED` — so the file stays in chronological order, and (c) when the buffer exceeds `guard.log_buffer_size`. Requests that only LOG pay zero write syscalls while they run, and a long request's LOG rows land as one batch. BLOCK evidence is never buffered — a crash or `kill` cannot lose it. `guard.log_buffer=0` restores the historic write-per-line behaviour. The syslog channel (BLOCK events only) is unaffected.
+`guard.log_buffer` — request-scoped LOG line buffering (opt-in, default off; set `1` to enable). LOG lines are appended to a per-request buffer instead of being written one by one; the buffer is flushed (a) once at request shutdown, (b) before every synchronous line — `BLOCK`/`ALLOW`/`TRUNCATED` — so the file stays in chronological order, and (c) when the buffer exceeds `guard.log_buffer_size`. Requests that only LOG pay zero write syscalls while they run, and a long request's LOG rows land as one batch. BLOCK evidence is never buffered — a crash or `kill` cannot lose it. Off by default because the default mode is `log`: audit rows must reach the file the moment the event happens (visible to a `tail -f`) and survive a request that is killed without a shutdown (PHP-FPM's `request_terminate_timeout` sends SIGTERM), so `guard.log_buffer=0` keeps the historic write-per-line behaviour. The syslog channel (BLOCK events only) is unaffected.
 
 `guard.log_buffer_size` — flush cap for the LOG buffer in bytes (default 65536 = 64 KiB): when the buffered bytes exceed this size the buffer is written out immediately. This bounds the memory a single request can pin in a LOG flood, on top of `guard.max_log_lines_per_request`. `0` disables the cap (flush only at request end / before a synchronous line).
 
@@ -482,7 +482,9 @@ Timestamps are ISO-8601 UTC with millisecond precision (`2026-12-24T15:00:00.123
 
 ### Buffered LOG writes (guard.log_buffer)
 
-With `guard.log_buffer=1` (default), LOG lines are **buffered per request** and reach the file in one batch — at request end, when the buffer exceeds `guard.log_buffer_size`, or right before the next synchronous line. `BLOCK`, `ALLOW` and `TRUNCATED` lines are always written synchronously, the moment they are produced, and a flush happens before them so the file stays in chronological order. Operators tailing the log should expect the LOG rows of a long request to appear when the request finishes; fail2ban is unaffected (it matches only `| BLOCK |` lines, which are synchronous) and the notifier tails asynchronously anyway. The request_id, IP/host/URI context and timestamps inside each line are unchanged — only the moment of the `write` moves. The C-side stream revalidation (dev/inode check at most once per second) happens at flush time, so a rotation that occurs during a long request is picked up the same way.
+With `guard.log_buffer=1` (opt-in — the default is `0`, every line is written as it happens), LOG lines are **buffered per request** and reach the file in one batch — at request end, when the buffer exceeds `guard.log_buffer_size`, or right before the next synchronous line. `BLOCK`, `ALLOW` and `TRUNCATED` lines are always written synchronously, the moment they are produced, and a flush happens before them so the file stays in chronological order. Operators tailing the log should expect the LOG rows of a long request to appear when the request finishes; fail2ban is unaffected (it matches only `| BLOCK |` lines, which are synchronous) and the notifier tails asynchronously anyway. The request_id, IP/host/URI context and timestamps inside each line are unchanged — only the moment of the `write` moves. The C-side stream revalidation (dev/inode check at most once per second) happens at flush time, so a rotation that occurs during a long request is picked up the same way.
+
+Why it is off by default: the default mode is `log`, and an audit row is worth most at the moment it is produced — visible to an operator tailing the file, and still on disk when a request dies without a shutdown (a crash, a `kill -9`, or the SIGTERM PHP-FPM sends a worker at `request_terminate_timeout`). Buffered LOG rows of such a request are lost. Turn it on for LOG floods, where trading that for one `fwrite` per request is the right call; `BLOCK` evidence never depends on it.
 
 ### Request-variable capture (BLOCK lines)
 
@@ -726,7 +728,7 @@ The primary script itself is compiled through the same hook: with `guard.include
 
 The log stream is cached per path (opened once, `flock` + `fflush` per line) instead of open/`fstat`/close per line: ~2–3 syscalls saved per logged call, which matters exactly in the flood scenario the caps defend against. Rotation is picked up automatically within ~1 s: `create`-style (new inode) reopens the stream, `copytruncate` resumes on the per-write size check. Lines written between a rename and the next revalidation land in the already-rotated file (data preserved, in the old file).
 
-LOG writes are batched: with `guard.log_buffer=1` (default) a LOG line is appended to a request-scoped buffer — no mutex, no `flock`, no `fflush` per event — and the buffer is written with a single `fwrite` at request end, before the next synchronous (BLOCK/ALLOW) line, or when the 64 KiB cap (`guard.log_buffer_size`) is reached. BLOCK/ALLOW lines keep the synchronous path (lock + `flock` + `fflush`) exactly as before, and `guard.log_buffer=0` restores the per-line writes. In `mode=log` under a flood this removes most of the per-event syscall cost while keeping the file in chronological order.
+LOG writes can be batched: with `guard.log_buffer=1` (opt-in, default `0`) a LOG line is appended to a request-scoped buffer — no mutex, no `flock`, no `fflush` per event — and the buffer is written with a single `fwrite` at request end, before the next synchronous (BLOCK/ALLOW) line, or when the 64 KiB cap (`guard.log_buffer_size`) is reached. BLOCK/ALLOW lines keep the synchronous path (lock + `flock` + `fflush`) exactly as before, and the default `guard.log_buffer=0` keeps the per-line writes. In `mode=log` under a flood this removes most of the per-event syscall cost while keeping the file in chronological order.
 
 ## Security Considerations
 
@@ -897,7 +899,7 @@ The primary script itself is compiled through the same hook: with `guard.include
 - Request context (`$_SERVER` values) is resolved lazily per logged event (`ensure_server_loaded()`); a request with no hooked calls and no log lines touches no superglobal and no entropy source.
 - Hook dispatch is a direct `zif_handler` replacement installed at MINIT (`zend_compile_string`/`zend_compile_file` are pointer-swapped too) — no `zend_execute_ex` override, so the Zend VM/JIT optimizations stay enabled.
 - Directory policies resolve once per request in `RINIT` into module globals (`guard.mode`, `guard.allow_log_file`); hooked calls read them via plain global reads — there is no per-call prefix traversal and nothing to cache.
-- LOG lines are buffered per request (`guard.log_buffer`, 64 KiB cap) and written in one batch; BLOCK/ALLOW/TRUNCATED stay synchronous.
+- LOG lines can be buffered per request (`guard.log_buffer=1`, opt-in; 64 KiB cap) and written in one batch; by default every line is written synchronously, and BLOCK/ALLOW/TRUNCATED always stay synchronous.
 - HTTP headers are cached per request: the cache is built lazily on the first `header`/`user_agent` condition evaluation of a request and freed in RSHUTDOWN; requests whose rules need no headers never build it.
 - All special characters in arguments and rules are escaped before logging (every C0 control and DEL as `\xNN`).
 - Process-function calls are matched twice (raw and shell-normalized argument string) in `block_pattern` mode only; in `log`/`block_all` the normalized copy is never used and the pass is skipped. Both passes are bounded by `guard.max_arg_length`.

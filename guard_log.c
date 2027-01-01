@@ -1147,10 +1147,11 @@ void guard_write_log(
         rule_esc = guard_escape(rule_str ? rule_str : "",
                                 rule_str ? strlen(rule_str) : 0);
     }
-    if (putenv_redacted) {
-        free(putenv_redacted);
-        putenv_redacted = NULL;
-    }
+    /* putenv_redacted stays alive until the line has been written and the
+     * syslog excerpt emitted: args_str points at it, and the JSON "args"
+     * field and guard_syslog_emit() read args_str below.  (Releasing it
+     * here put freed heap bytes into the JSON putenv line and into the
+     * syslog excerpt of a blocked putenv.) */
 
     smart_str bt = {0};
     {
@@ -1433,6 +1434,9 @@ void guard_write_log(
         guard_syslog_emit(func_name, args_str, rule_str, reqid, ip, uri);
     }
 
+    if (putenv_redacted) {
+        free(putenv_redacted);      /* last reader of args_str is done */
+    }
     if (esc) {
         zend_string_release(esc);
     }

@@ -109,5 +109,23 @@ if ($allow_line !== null) {
     echo "SKIP: no eval LOG line found for null-field checks\n";
 }
 
+/* 4. putenv(): the redacted copy reaches the JSON "args" field intact.
+ *    Regression: the redacted copy was released before the line was
+ *    built, so the field carried freed heap bytes instead. */
+putenv('API_TOKEN=abcdefghijklmnopqrstuvwxyz012345');
+$log = (string)@file_get_contents($log_path);
+$pv = null;
+foreach (array_values(array_filter(explode("\n", $log), 'strlen')) as $ln) {
+    $d = json_decode($ln, true);
+    if (is_array($d) && ($d['func'] ?? '') === 'putenv') { $pv = $d; break; }
+}
+check('putenv LOG line parses as JSON', is_array($pv));
+if (is_array($pv)) {
+    check('putenv: JSON args field carries the redacted value',
+          $pv['args'] === 'API_TOKEN=[a-z0-9]{32}');
+    check('putenv: the secret value never appears in the log',
+          strpos($log, 'abcdefghijklmnopqrstuvwxyz012345') === false);
+}
+
 echo "\n=== Summary ===\nPassed: $passed\nFailed: $failed\n";
 exit($failed > 0 ? 1 : 0);

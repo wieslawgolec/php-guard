@@ -220,7 +220,7 @@ guard.log_format=text
 guard.include_filter=
 guard.test_rule=
 guard.incoming_request_id_header=
-guard.log_buffer=1
+guard.log_buffer=0
 guard.log_buffer_size=65536
 ```
 
@@ -250,7 +250,7 @@ guard.log_buffer_size=65536
 - `guard.include_filter` → 空（关闭；以逗号分隔的路径前缀列表 — 加上表示"任意流包装器"的特殊 `://` 条目 — 将 `guard.include_hook` 可见性钩子收窄到仅感兴趣的 include，例如 `/tmp/,/dev/shm,php://,://`）
 - `guard.test_rule` → 空（关闭；仅限 CLI/phpdbg — 离线规则测试器，见下文）
 - `guard.incoming_request_id_header` → 空（关闭；设置为 HTTP 头名称（如 `X-Request-ID`）时，该头的值成为本请求每条 guard 日志行的 `request_id` — 与代理/APM 关联；头缺失或不安全时回退到内部生成的 id）
-- `guard.log_buffer` → `1`（开启；LOG 行按请求缓冲并一次性批量写入 — 见日志格式；`0` 每行同步写入）
+- `guard.log_buffer` → `0`（关闭；每行同步写入；`1` 开启后 LOG 行按请求缓冲并一次性批量写入 — 见日志格式）
 - `guard.log_buffer_size` → `65536`（64 KiB；LOG 缓冲超过该字节数时立即写出，`0` 禁用上限）
 
 `guard.empty_rules_action` 控制 `block_pattern` 模式下无可用规则时的行为（**默认 `block`** — fail-closed）：
@@ -318,7 +318,7 @@ php tools/test-rule.php --func=exec --args="c'u'rl http://10.0.0.1/x" \
 
 `guard.incoming_request_id_header` — 可选的代理/APM 关联。设置为 HTTP 头名称（如 `X-Request-ID`）后，guard 在构建本请求第一条日志行时在 `$_SERVER`（`HTTP_X_REQUEST_ID`）中查找该头，并将其值用作本请求每条日志行的 `request_id` — 因此 BLOCK 事件携带反向代理、CDN 或 APM 已经记录的精确关联键，guard 行无需对照表即可加入分布式追踪。该值仅在为可打印 ASCII、不含空白或日志行分隔符（`|`、制表符、引号、反斜杠）且不超过 128 字节时原样使用；其他情况（头缺失、为空、二进制、过长）回退到内部生成的 id。`PHP_INI_SYSTEM`，默认为空。
 
-`guard.log_buffer` — 按请求缓冲 LOG 行（默认开启）。LOG 行被追加到每请求缓冲区，而不是逐行写入；缓冲区在 (a) 请求关闭时、(b) 每条同步行 — `BLOCK`/`ALLOW`/`TRUNCATED` — 之前，以及 (c) 超过 `guard.log_buffer_size` 时写出，因此文件保持时间顺序。只产生 LOG 的请求在运行期间付出零写系统调用，长请求的 LOG 行成批落盘。BLOCK 证据从不缓冲 — 崩溃或 `kill` 不会丢失它。`guard.log_buffer=0` 恢复历史的逐行写入行为。syslog 通道（仅 BLOCK 事件）不受影响。
+`guard.log_buffer` — 按请求缓冲 LOG 行（可选，默认关闭；设为 `1` 开启）。LOG 行被追加到每请求缓冲区，而不是逐行写入；缓冲区在 (a) 请求关闭时、(b) 每条同步行 — `BLOCK`/`ALLOW`/`TRUNCATED` — 之前，以及 (c) 超过 `guard.log_buffer_size` 时写出，因此文件保持时间顺序。只产生 LOG 的请求在运行期间付出零写系统调用，长请求的 LOG 行成批落盘。BLOCK 证据从不缓冲 — 崩溃或 `kill` 不会丢失它。默认关闭，因为默认模式是 `log`：审计行必须在事件发生的那一刻落盘（对 `tail -f` 可见），并在请求被直接杀死而未执行关闭阶段时仍然保留（PHP-FPM 的 `request_terminate_timeout` 发送 SIGTERM），因此 `guard.log_buffer=0` 保持历史的逐行写入行为。syslog 通道（仅 BLOCK 事件）不受影响。
 
 `guard.log_buffer_size` — LOG 缓冲的写出上限（字节，默认 65536 = 64 KiB）：缓冲字节超过该大小时立即写出。它在 `guard.max_log_lines_per_request` 之外限制了单个请求在 LOG 洪水中可占用的内存。`0` 禁用上限（仅在请求结束/同步行之前写出）。
 
@@ -477,7 +477,9 @@ imap_open  \{
 
 ### 缓冲的 LOG 写入（guard.log_buffer）
 
-启用 `guard.log_buffer=1`（默认）时，LOG 行**按请求缓冲**，成批到达文件 — 在请求结束时、缓冲超过 `guard.log_buffer_size` 时，或恰在下一条同步行之前。`BLOCK`、`ALLOW` 和 `TRUNCATED` 行总是在产生的那一刻同步写入，且写它们之前会先写出缓冲，文件保持时间顺序。通过 `tail -f` 观察日志的运维应预期长请求的 LOG 行在请求结束后出现；fail2ban 不受影响（它只匹配 `| BLOCK |` 行，这些行是同步的），通知器本就异步 tail。每行内的 request_id、IP/host/URI 上下文与时间戳不变 — 改变的只是 `write` 的时刻。C 侧的流重新验证（dev/inode 检查至多每秒一次）发生在缓冲写出时，因此长请求期间的轮转同样被接手。
+启用 `guard.log_buffer=1`（可选 — 默认为 `0`，每行在发生时即写入）时，LOG 行**按请求缓冲**，成批到达文件 — 在请求结束时、缓冲超过 `guard.log_buffer_size` 时，或恰在下一条同步行之前。`BLOCK`、`ALLOW` 和 `TRUNCATED` 行总是在产生的那一刻同步写入，且写它们之前会先写出缓冲，文件保持时间顺序。通过 `tail -f` 观察日志的运维应预期长请求的 LOG 行在请求结束后出现；fail2ban 不受影响（它只匹配 `| BLOCK |` 行，这些行是同步的），通知器本就异步 tail。每行内的 request_id、IP/host/URI 上下文与时间戳不变 — 改变的只是 `write` 的时刻。C 侧的流重新验证（dev/inode 检查至多每秒一次）发生在缓冲写出时，因此长请求期间的轮转同样被接手。
+
+默认关闭的原因：默认模式是 `log`，而审计行在产生的那一刻价值最高 — 对正在查看日志的运维可见，并且在请求未执行关闭阶段就终止（崩溃、`kill -9`，或 PHP-FPM 在 `request_terminate_timeout` 时发送的 SIGTERM）时仍然留在磁盘上。这类请求被缓冲的 LOG 行会丢失。在 LOG 洪水场景下开启该选项是合理的取舍；BLOCK 证据从不依赖它。
 
 ### 请求变量捕获（BLOCK 行）
 
@@ -718,7 +720,7 @@ sudo systemctl disable  php8.6-guard-webhook-notifier    # 不开机自启
 
 日志流按路径缓存（打开一次，每行 `flock` + `fflush`）而不是每行 open/`fstat`/close：每次被记录的调用节省约 2–3 次系统调用，这在上限所防御的洪水场景中恰好重要。轮转在约 1 秒内自动被接手：`create` 风格（新 inode）重新打开流，`copytruncate` 通过每次写入的大小检查恢复。在 rename 与下一次重新验证之间写入的行落入已轮转的文件（数据保留在旧文件中）。
 
-LOG 写入被批量化：启用 `guard.log_buffer=1`（默认）时，LOG 行被追加到按请求的缓冲区 — 每个事件没有互斥锁、`flock`、`fflush` — 缓冲在请求结束时、下一条同步（BLOCK/ALLOW）行之前，或达到 64 KiB 上限（`guard.log_buffer_size`）时用一次 `fwrite` 写出。BLOCK/ALLOW 行保持同步路径（加锁 + `flock` + `fflush`）与之前完全一致，`guard.log_buffer=0` 恢复逐行写入。在洪水下的 `log` 模式中，这消除了每事件的大部分系统调用开销，同时保持文件的时间顺序。
+LOG 写入可以被批量化：启用 `guard.log_buffer=1`（可选，默认 `0`）时，LOG 行被追加到按请求的缓冲区 — 每个事件没有互斥锁、`flock`、`fflush` — 缓冲在请求结束时、下一条同步（BLOCK/ALLOW）行之前，或达到 64 KiB 上限（`guard.log_buffer_size`）时用一次 `fwrite` 写出。BLOCK/ALLOW 行保持同步路径（加锁 + `flock` + `fflush`）与之前完全一致，默认的 `guard.log_buffer=0` 保持逐行写入。在洪水下的 `log` 模式中，这消除了每事件的大部分系统调用开销，同时保持文件的时间顺序。
 
 ## 安全注意事项
 
@@ -889,7 +891,7 @@ php-guard 钩住固定列表的内部函数和 `eval()`。以下已知执行汇*
 - 请求上下文（`$_SERVER` 值）按被记录的事件惰性解析（`ensure_server_loaded()`）；没有 hook 调用、没有日志行的请求不会触及任何超全局变量或熵源。
 - Hook 分发是 MINIT 时安装的直接 `zif_handler` 替换（`zend_compile_string`/`zend_compile_file` 同样为指针替换）— 不覆盖 `zend_execute_ex`，因此 Zend VM/JIT 优化保持启用。
 - 目录策略在 `RINIT` 中每请求解析一次并存入模块全局（`guard.mode`、`guard.allow_log_file`）；被钩住的调用通过普通全局读取获取 — 没有每次调用的前缀遍历，也无缓存需求。
-- LOG 行按请求缓冲（`guard.log_buffer`，64 KiB 上限）并成批写入；BLOCK/ALLOW/TRUNCATED 保持同步。
+- 可选的 `guard.log_buffer=1`（64 KiB 上限）将 LOG 行按请求缓冲并成批写入；默认每行同步写入，BLOCK/ALLOW/TRUNCATED 始终保持同步。
 - HTTP 头按请求缓存：缓存在请求首次评估 `header`/`user_agent` 条件时惰性构建，在 RSHUTDOWN 中释放；规则不需要头的请求永远不会构建它。
 - 参数和规则中的特殊字符在记录前会被转义（所有 C0 控制字符和 DEL 写作 `\xNN`）。
 - 进程函数调用被匹配两次（原始与 shell 归一化的参数串），且仅在 `block_pattern` 模式下；在 `log`/`block_all` 中归一化副本不被使用，该通道被跳过。两个通道均受 `guard.max_arg_length` 约束。

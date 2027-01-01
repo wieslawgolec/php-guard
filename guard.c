@@ -94,8 +94,8 @@ PHP_GINIT_FUNCTION(guard)
     guard_globals->test_rule        = "";
     guard_globals->test_rule_file   = "";
     guard_globals->incoming_request_id_header = "";
-    guard_globals->log_buffer       = 1;     /* buffer LOG lines by default */
-    guard_globals->log_buffer_size  = 65536; /* 64 KiB flush cap            */
+    guard_globals->log_buffer       = 0;     /* opt-in: historic per-line writes */
+    guard_globals->log_buffer_size  = 65536; /* 64 KiB flush cap              */
     memset(&guard_globals->log_buf, 0, sizeof(smart_str));
     guard_globals->log_lines_this_request = 0;
     guard_globals->log_limit_reached = 0;
@@ -247,12 +247,17 @@ PHP_INI_BEGIN()
                       PHP_INI_SYSTEM, OnUpdateString,
                       incoming_request_id_header,
                       zend_guard_globals, guard_globals)
-    /* Zero-overhead logging: buffer LOG lines in a request-scoped buffer
-     * and write them once (RSHUTDOWN, buffer cap, or before the next
+    /* Optional batching: buffer LOG lines in a request-scoped buffer and
+     * write them once (RSHUTDOWN, buffer cap, or before the next
      * synchronous line) instead of paying lock/flock/fflush per event.
      * BLOCK and ALLOW lines are never buffered — forensic evidence is
-     * written the moment it is produced. */
-    STD_PHP_INI_ENTRY("guard.log_buffer", "1",
+     * written the moment it is produced.  OFF by default: the default
+     * mode is `log`, and an operator's audit rows must reach the file
+     * when the event happens (visible to a `tail -f`, and surviving a
+     * request that is killed without a shutdown — FPM's
+     * request_terminate_timeout sends SIGTERM).  Opt in explicitly for
+     * LOG floods; guard.log_buffer=0 keeps the historic per-line writes. */
+    STD_PHP_INI_ENTRY("guard.log_buffer", "0",
                       PHP_INI_SYSTEM, OnUpdateBool,
                       log_buffer, zend_guard_globals, guard_globals)
     /* Flush cap for the LOG line buffer: when the buffered bytes exceed
@@ -2447,9 +2452,10 @@ PHP_RINIT_FUNCTION(guard)
 PHP_RSHUTDOWN_FUNCTION(guard)
 {
     /* Write the buffered LOG lines before anything is torn down — this
-     * is the normal flush point for guard.log_buffer=1.  BLOCK / ALLOW
-     * lines were already written synchronously when they happened, so
-     * forensic evidence never depends on this call. */
+     * is the normal flush point for guard.log_buffer=1 (opt-in).  BLOCK /
+     * ALLOW lines were already written synchronously when they happened,
+     * so forensic evidence never depends on this call.  With the default
+     * guard.log_buffer=0 the buffer is empty and this is a no-op. */
     guard_flush_log_buffer();
 
     if (GUARD_G(request_id)) {

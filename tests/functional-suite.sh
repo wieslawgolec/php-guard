@@ -97,6 +97,14 @@ GID_=$(id -g)
 OWN="-d guard.policy_owner=$UID_ -d guard.policy_group=$GID_"
 OWN_SKIP="-d guard.policy_owner=* -d guard.policy_group=*"
 
+# Fresh state.  The tests write fixed /tmp paths and several of them count
+# lines or expect "nothing on disk yet" — a log left behind by an earlier
+# run on the same machine would be appended to and turn those checks
+# into false failures (LOGHIT, ROT, RID).  CI runners start empty; a local
+# rerun does not.
+rm -f /tmp/php-guard-*.log /tmp/php-guard-*.log.rotated /tmp/php-guard-rules-*.txt \
+      /tmp/php-guard-whitelist-*.txt /tmp/php-guard-owner-rules.txt
+
 # ---------------------------------------------------------------------------
 # Smoke test: extension loads and registers its functions
 # ---------------------------------------------------------------------------
@@ -466,6 +474,19 @@ run_with_gdb "request id" \
       tests/test_request_id.php
 RC_RID=$?
 
+# ---- guard.log_buffer: opt-in buffered LOG writes ----
+# Run WITHOUT -d guard.log_buffer: the parent verifies the default (0 =
+# synchronous writes) in its own process and runs every buffered
+# scenario in a child PHP that pauses mid-request while the parent
+# inspects the log (includes ~2 s sleep for the rotation revalidation).
+run_with_gdb "log_buffer (opt-in)" \
+  php $EXT -d guard.mode=log \
+      -d guard.rules_file= \
+      -d 'guard.policy_dir=' \
+      -d guard.log_file=/tmp/php-guard-logbuf.log \
+      tests/test_log_buffer.php
+RC_LOGBUF=$?
+
 # ---- log_channel gating (syslog emits are best-effort) ----
 run_with_gdb "syslog channel" \
   php $EXT -d guard.mode=log \
@@ -630,7 +651,7 @@ RC_TESTER=0
 [ "$RC_TESTER1" -eq 0 ] && [ "$RC_TESTER2" -eq 0 ] && [ "$RC_WRAP" -eq 0 ] && \
 [ "$RC_EXAMPLES" -eq 0 ] || RC_TESTER=1
 
-echo "=== Result: SMOKE=$RC_SMOKE LOG=$RC_LOG LOGHIT=$RC_LOGHIT BA=$RC_BA BP=$RC_BP EMPTY=$RC_EMPTY RL=$RC_RL NONE=$RC_NONE DIS=$RC_DIS POL=$RC_POL SYM=$RC_SYM ESC=$RC_ESC DEF=$RC_DEF OWNM=$RC_OWNM OWNW=$RC_OWNW ALLOW=$RC_ALLOW BYPASS=$RC_BYPASS FIELDS=$RC_FIELDS MRESET=$RC_MRESET PENV=$RC_PENV MAIL=$RC_MAIL IMAP=$RC_IMAP INC=$RC_INC ALOG=$RC_ALOG BTLOG=$RC_BTLOG RVARS=$RC_RVARS PTV=$RC_PTV PTV0=$RC_PTV0 ROT=$RC_ROT RID=$RC_RID SYSLOG=$RC_SYSLOG JSON=$RC_JSON INCF=$RC_INCF NORM=$RC_NORM TESTER=$RC_TESTER ==="
+echo "=== Result: SMOKE=$RC_SMOKE LOG=$RC_LOG LOGHIT=$RC_LOGHIT BA=$RC_BA BP=$RC_BP EMPTY=$RC_EMPTY RL=$RC_RL NONE=$RC_NONE DIS=$RC_DIS POL=$RC_POL SYM=$RC_SYM ESC=$RC_ESC DEF=$RC_DEF OWNM=$RC_OWNM OWNW=$RC_OWNW ALLOW=$RC_ALLOW BYPASS=$RC_BYPASS FIELDS=$RC_FIELDS MRESET=$RC_MRESET PENV=$RC_PENV MAIL=$RC_MAIL IMAP=$RC_IMAP INC=$RC_INC ALOG=$RC_ALOG BTLOG=$RC_BTLOG RVARS=$RC_RVARS PTV=$RC_PTV PTV0=$RC_PTV0 ROT=$RC_ROT RID=$RC_RID LOGBUF=$RC_LOGBUF SYSLOG=$RC_SYSLOG JSON=$RC_JSON INCF=$RC_INCF NORM=$RC_NORM TESTER=$RC_TESTER ==="
 
 [ "$RC_SMOKE"  -eq 0 ] && \
 [ $RC_LOG   -eq 0 ] && \
@@ -662,6 +683,7 @@ echo "=== Result: SMOKE=$RC_SMOKE LOG=$RC_LOG LOGHIT=$RC_LOGHIT BA=$RC_BA BP=$RC
 [ $RC_PTV0   -eq 0 ] && \
 [ $RC_ROT    -eq 0 ] && \
 [ $RC_RID    -eq 0 ] && \
+[ $RC_LOGBUF -eq 0 ] && \
 [ $RC_SYSLOG -eq 0 ] && \
 [ $RC_JSON   -eq 0 ] && \
 [ $RC_INCF   -eq 0 ] && \

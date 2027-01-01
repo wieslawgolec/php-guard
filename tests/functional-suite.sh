@@ -529,6 +529,13 @@ RC_NORM=$?
 # (both matches, lexically sorted, space-joined) is deterministic on
 # every filesystem — a system path like /b?n/c?t would depend on the
 # host's /bin contents and readdir order.
+#
+# The -r payload must be NON-empty ('1;' — a no-op statement): PHP 7's
+# CLI exits 254 when zend_eval_string_ex() fails, and compiling an empty
+# string returns a NULL op_array on PHP 7.0-7.4 (Zend compile_string
+# has an explicit Z_STRLEN==0 early return; PHP 8 ignores the eval
+# result in the CLI and exits 0 either way).  The exit-0 assertion below
+# therefore also regression-tests this on every PHP version.
 printf 'exec\t\\bcat\\b\n' > /tmp/php-guard-rules-tester.txt
 printf 'exec\t^cat\n' > /tmp/php-guard-whitelist-tester.txt
 TESTER_GLOB_DIR="/tmp/php-guard-tester-glob.$$"
@@ -543,7 +550,7 @@ php $EXT -d guard.mode=block_pattern \
     -d guard.rules_file=/tmp/php-guard-rules-tester.txt \
     -d guard.whitelist_file=/tmp/php-guard-whitelist-tester.txt \
     -d "guard.test_rule=\"exec $TESTER_GLOB_DIR/c?t /etc/passwd\"" \
-    -r '' | tee /tmp/php-guard-tester-glob.out
+    -r '1;' | tee /tmp/php-guard-tester-glob.out
 RC_TESTER1=${PIPESTATUS[0]}
 grep -q "offline rule tester" /tmp/php-guard-tester-glob.out && \
 grep -qF "normalized : $TESTER_GLOB_DIR/cat $TESTER_GLOB_DIR/cut /etc/passwd" \
@@ -558,16 +565,70 @@ php $EXT -d guard.mode=block_pattern \
     -d guard.rules_file=/tmp/php-guard-rules-tester.txt \
     -d guard.whitelist_file=/tmp/php-guard-whitelist-tester.txt \
     -d 'guard.test_rule="exec cat /etc/passwd"' \
-    -r '' | tee /tmp/php-guard-tester-wl.out
+    -r '1;' | tee /tmp/php-guard-tester-wl.out
 RC_TESTER2=${PIPESTATUS[0]}
 grep -q "whitelist       : ALLOW" /tmp/php-guard-tester-wl.out || RC_TESTER2=1
 echo "--- rule tester (whitelist) exit: $RC_TESTER2 ---"
 echo "::endgroup::"
 
+# ---- tools/test-rule.php wrapper (same engine, friendly CLI) ----
+# Exercises the wrapper's plumbing end-to-end: --rules/--whitelist/--file
+# passthrough, shell normalization in the engine, and a verdict computed
+# from the passed whitelist (c'a't normalizes to cat, which the suite's
+# whitelist ^cat then allows).  The exit-0 requirement covers the PHP 7
+# -r exit-code regression again, on every PHP version.
+echo "::group::tools/test-rule.php wrapper"
+php tools/test-rule.php \
+    --extension="$GUARD_SO" \
+    --rules=/tmp/php-guard-rules-tester.txt \
+    --whitelist=/tmp/php-guard-whitelist-tester.txt \
+    --func=exec \
+    --args="c'a't /etc/passwd" \
+    --file=/var/www/html/uploads/shell.php \
+    | tee /tmp/php-guard-wrapper.out
+RC_WRAP=${PIPESTATUS[0]}
+grep -q "offline rule tester" /tmp/php-guard-wrapper.out && \
+grep -qF "rules      : /tmp/php-guard-rules-tester.txt" \
+  /tmp/php-guard-wrapper.out && \
+grep -qF "whitelist  : /tmp/php-guard-whitelist-tester.txt" \
+  /tmp/php-guard-wrapper.out && \
+grep -qF "file       : /var/www/html/uploads/shell.php" \
+  /tmp/php-guard-wrapper.out && \
+grep -qF "normalized : cat /etc/passwd" /tmp/php-guard-wrapper.out && \
+grep -qF "whitelist       : ALLOW" /tmp/php-guard-wrapper.out || RC_WRAP=1
+echo "--- rule tester wrapper exit: $RC_WRAP ---"
+echo "::endgroup::"
+
+# ---- examples/ starter rule packs load without warnings ----
+# Every shipped pack must load through the real rule engine with zero
+# load-time warnings (bad regex, unknown field, stray token) on every
+# PHP version of the matrix.
+echo "::group::examples rule packs"
+RC_EXAMPLES=0
+for exf in examples/*.rules.conf; do
+    [ -f "$exf" ] || continue
+    exwl="${exf/rules.conf/whitelist.conf}"
+    php $EXT -d guard.mode=log \
+        -d 'guard.policy_owner=*' -d 'guard.policy_group=*' \
+        -d "guard.rules_file=$PWD/$exf" \
+        -d "guard.whitelist_file=$PWD/$exwl" \
+        -d 'guard.test_rule="exec ls"' -r '1;' > /tmp/php-guard-example.out 2>&1
+    if grep -qiE "failed to compile|unknown field|malformed|stray token|unterminated" \
+        /tmp/php-guard-example.out; then
+        echo "example pack $exf produced load warnings:"
+        grep -iE "failed to compile|unknown field|malformed|stray token|unterminated" \
+            /tmp/php-guard-example.out
+        RC_EXAMPLES=1
+    fi
+done
+echo "--- examples rule packs exit: $RC_EXAMPLES ---"
+echo "::endgroup::"
+
 rm -rf "$TESTER_GLOB_DIR"
 
 RC_TESTER=0
-[ "$RC_TESTER1" -eq 0 ] && [ "$RC_TESTER2" -eq 0 ] || RC_TESTER=1
+[ "$RC_TESTER1" -eq 0 ] && [ "$RC_TESTER2" -eq 0 ] && [ "$RC_WRAP" -eq 0 ] && \
+[ "$RC_EXAMPLES" -eq 0 ] || RC_TESTER=1
 
 echo "=== Result: SMOKE=$RC_SMOKE LOG=$RC_LOG LOGHIT=$RC_LOGHIT BA=$RC_BA BP=$RC_BP EMPTY=$RC_EMPTY RL=$RC_RL NONE=$RC_NONE DIS=$RC_DIS POL=$RC_POL SYM=$RC_SYM ESC=$RC_ESC DEF=$RC_DEF OWNM=$RC_OWNM OWNW=$RC_OWNW ALLOW=$RC_ALLOW BYPASS=$RC_BYPASS FIELDS=$RC_FIELDS MRESET=$RC_MRESET PENV=$RC_PENV MAIL=$RC_MAIL IMAP=$RC_IMAP INC=$RC_INC ALOG=$RC_ALOG BTLOG=$RC_BTLOG RVARS=$RC_RVARS PTV=$RC_PTV PTV0=$RC_PTV0 ROT=$RC_ROT RID=$RC_RID SYSLOG=$RC_SYSLOG JSON=$RC_JSON INCF=$RC_INCF NORM=$RC_NORM TESTER=$RC_TESTER ==="
 

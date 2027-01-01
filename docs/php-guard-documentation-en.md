@@ -302,7 +302,15 @@ Entries are path/wrapper prefixes (`/tmp/` matches `/tmp/staging/x.php`; `php://
 ```bash
 php -d extension=guard.so \
      -d guard.rules_file=/etc/php-guard/8.6/rules.conf \
-     -d 'guard.test_rule=exec rm -rf ${IFS}/tmp' -r ''
+     -d 'guard.test_rule=exec rm -rf ${IFS}/tmp' -r '1;'
+```
+
+The `-r` payload must be non-empty (`1;` is a no-op statement): PHP 7.0–7.4 exit with status 254 when the `-r` code compiles to a NULL op-array, which an empty string always produces on those versions. `guard.test_rule_file` optionally supplies the file context that rules with a `file=` condition are matched against (the file the call would be made from). The friendlier front-end is `tools/test-rule.php` (see [Repository Contents](../README.md#repository-contents) in the README):
+
+```bash
+php tools/test-rule.php --func=exec --args="c'u'rl http://10.0.0.1/x" \
+    --rules=examples/paranoid-read-only.rules.conf \
+    --file=/var/www/html/index.php
 ```
 
 Quote the value (`-d 'guard.test_rule="…"'`) when it contains `|` or `&` — PHP parses unquoted `-d` values as INI expressions. On a web SAPI the setting is refused with a startup warning and completely ignored, so a stray `php.ini` entry can never disable guard on a production pool.

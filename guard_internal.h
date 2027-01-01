@@ -245,6 +245,8 @@ ZEND_BEGIN_MODULE_GLOBALS(guard)
                                      * guard.c at MINIT)                    */
     char        *test_rule;        /* guard.test_rule: run the offline rule
                                      * tester at CLI startup and stop       */
+    char        *test_rule_file;   /* guard.test_rule_file: file context for
+                                     * the tester (file= rule conditions)   */
     zend_long    log_lines_this_request;
     zend_bool    log_limit_reached;
     zend_string *request_id;

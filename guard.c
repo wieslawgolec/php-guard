@@ -92,6 +92,7 @@ PHP_GINIT_FUNCTION(guard)
     guard_globals->log_format       = 0;    /* GUARD_LOG_FORMAT_TEXT */
     guard_globals->include_filter   = "";
     guard_globals->test_rule        = "";
+    guard_globals->test_rule_file   = "";
     guard_globals->log_lines_this_request = 0;
     guard_globals->log_limit_reached = 0;
     guard_globals->request_id     = NULL;
@@ -225,6 +226,12 @@ PHP_INI_BEGIN()
     STD_PHP_INI_ENTRY("guard.test_rule", "",
                       PHP_INI_SYSTEM, OnUpdateString,
                       test_rule, zend_guard_globals, guard_globals)
+    /* Optional file context for the tester: the value rules with a
+     * file= condition are evaluated against (the file the call would
+     * be made from).  Only meaningful together with guard.test_rule. */
+    STD_PHP_INI_ENTRY("guard.test_rule_file", "",
+                      PHP_INI_SYSTEM, OnUpdateString,
+                      test_rule_file, zend_guard_globals, guard_globals)
 PHP_INI_END()
 
 static int guard_random_bytes(void *buf, size_t len)
@@ -1955,7 +1962,7 @@ static void guard_check_uncovered_sinks(void)
 /* the remainder of the request so nothing is blocked while testing.     */
 /* Canonical invocation:                                                 */
 /*   php -d extension=guard.so -d guard.rules_file=rules.conf \          */
-/*        -d guard.test_rule='exec rm -rf ${IFS}/tmp' -r ''              */
+/*        -d guard.test_rule='exec rm -rf ${IFS}/tmp' -r '1;'           */
 /* --------------------------------------------------------------------- */
 static void guard_run_rule_tester(void)
 {
@@ -1986,6 +1993,11 @@ static void guard_run_rule_tester(void)
     memcpy(func, spec, flen);
     func[flen] = '\0';
 
+    /* Optional file context (guard.test_rule_file): what rules with a
+     * file= condition are matched against. */
+    const char *tfile = GUARD_G(test_rule_file) ? GUARD_G(test_rule_file)
+                                                 : "";
+
     php_printf("=== php-guard %s — offline rule tester ===\n",
                GUARD_VERSION);
     php_printf("rules      : %s\n",
@@ -1996,6 +2008,9 @@ static void guard_run_rule_tester(void)
                    ? GUARD_G(whitelist_file) : "(none)");
     php_printf("function   : %s\n", func);
     php_printf("args       : %s\n", args);
+    if (*tfile) {
+        php_printf("file       : %s\n", tfile);
+    }
 
     /* The shell-normalized copy the second match pass would use. */
     if (guard_is_shell_func(func)) {
@@ -2007,7 +2022,7 @@ static void guard_run_rule_tester(void)
         }
     }
 
-    guard_ctx_init(&ctx, NULL, NULL);
+    guard_ctx_init(&ctx, NULL, *tfile ? tfile : NULL);
 
     GUARD_LOCK();
 
@@ -2127,8 +2142,8 @@ static void guard_run_rule_tester(void)
     }
 
     php_printf("\nnote: guard.test_rule forced guard.mode=none for the "
-               "remainder of\n      this request; run it with an empty "
-               "script: -r ''\n");
+               "remainder of\n      this request; run it with a no-op "
+               "script: -r '1;'\n");
 
     if (norm.s) {
         zend_string_release(norm.s);

@@ -51,6 +51,14 @@ See CHANGELOG.md for the complete list.
    <file name="guard_rules.h" role="src" />
    <file name="guard-notifier.py" role="script" tasks:replace="from=&quot;@GUARD_VERSION@&quot; to=&quot;version&quot; type=&quot;package-info&quot;" />
    <file name="notifier.env.example" role="data" />
+   <file name="tools/test-rule.php" role="script" />
+   <dir name="examples">
+    <file name="wordpress.rules.conf" role="doc" />
+    <file name="wordpress.whitelist.conf" role="doc" />
+    <file name="laravel-symfony.rules.conf" role="doc" />
+    <file name="laravel-symfony.whitelist.conf" role="doc" />
+    <file name="paranoid-read-only.rules.conf" role="doc" />
+   </dir>
    <file name="README.md" role="doc" />
    <file name="CHANGELOG.md" role="doc" />
    <file name="SECURITY.md" role="doc" />

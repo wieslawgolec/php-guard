@@ -7,6 +7,35 @@ All notable changes to php-guard are documented here. Format follows
 
 ### Added
 
+- **`tools/test-rule.php` — friendly CLI front-end for the offline rule
+  tester.**  Wraps the extension's own engine (`guard.test_rule`) in a
+  fresh CLI process: `--func`, repeatable `--args`, `--rules`,
+  `--whitelist`, `--file` (the calling file for `file=` conditions, via
+  the new `guard.test_rule_file` INI), `--extension` and `--php`.  The
+  wrapper skips the hardened ownership checks for its offline test run
+  only (`guard.policy_owner/group=*`), detects a failed extension load
+  with actionable guidance, and exits non-zero when any test run fails.
+  PHP 7.0-compatible; the underlying `-r` payload is always a no-op
+  statement (`1;`).
+
+- **`guard.test_rule_file` INI** — optional file context for the offline
+  rule tester: the value that rules with a `file=` condition are
+  matched against (the file the tested call would be made from).  The
+  tester report shows it; `tools/test-rule.php --file` maps onto it.
+
+- **Starter rule packs in `examples/`** — curated, commented rulesets to
+  deploy `block_pattern` from instead of a blank file:
+  `wordpress.rules.conf` + `wordpress.whitelist.conf` (block execution
+  from the uploads tree, network/staging tooling and webshell staples;
+  allow `wp_mail()` and core paths), `laravel-symfony.rules.conf` +
+  `laravel-symfony.whitelist.conf` (no shell from web-reached app
+  paths; `artisan` / `bin/console` allowed via `file=` conditions), and
+  `paranoid-read-only.rules.conf` (every sink blocked plus
+  defence-in-depth patterns — network tools, interpreters, `/dev/tcp`,
+  encoders, persistence).  The functional suite loads every pack on
+  every PHP version of the matrix and fails on any load-time warning
+  (bad regex, unknown field, stray token).
+
 - **PCRE2 (JIT) rule matching, auto-detected at configure time.**  When
   `pcre2.h` and `libpcre2-8` are present (`--enable-guard-pcre2`,
   default auto-detect), rules compile through `pcre2_compile()` +
@@ -115,18 +144,50 @@ All notable changes to php-guard are documented here. Format follows
   `test_all_ok` notice are provider-neutral now (translated in all
   three languages).
 
+- **README restructured as an onboarding guide.**  Badges, a 30-second
+  quick start (install → verify with `php -m | grep guard` → first
+  block → offline test), a "What it looks like" section with real LOG /
+  BLOCK / JSON sample lines (including the ERE-shape redaction and the
+  backtrace field), a core-modes comparison table, six themed
+  highlights linking into the documentation, the Ubuntu 20.04 caveats
+  collapsed into a `<details>` block, and pointers to the tester
+  wrapper and the `examples/` packs.  The full feature catalogue and
+  configuration reference stay in the documentation.
+
+### Fixed
+
+- **Functional suite: the offline rule-tester checks failed on PHP
+  7.0–7.4 with exit code 254.**  Stock PHP 7 CLI exits 254 when the
+  `-r` code fails to compile (`zend_eval_string_ex()` FAILURE), and an
+  empty `-r` payload always compiles to a NULL op-array on those
+  versions (PHP 8's CLI ignores the eval result and exits 0 either
+  way).  The tester checks now use a no-op payload (`-r '1;'`), and the
+  wrapper does the same; the suite's exit-0 assertions therefore cover
+  this on every PHP version.  Verified on a real PHP 7.4.33 build:
+  `php -r ''` → 254, `php -r '1;'` → 0.
+
+- `tests/test_log_format_json.php` skips (instead of failing) when
+  ext/json is unavailable — minimal `--disable-all` PHP builds (like
+  the project's own Ubuntu 20.04 source-built rows) cannot run the
+  assertions; the extension's JSON writer itself needs nothing.
+
 ### Testing
 
 - New functional tests: `tests/test_log_format_json.php` (JSON line
-  schema, typing, escaping, null fields),
+  schema, typing, escaping, null fields; skips without ext/json),
   `tests/test_include_filter.php` (prefilter passes /tmp and wrappers,
   skips non-matching paths even when an include rule would match),
   `tests/test_shell_normalize.php` (glob expansion, multi-match
   expansion, no-match literal, base64 decode with and without decoder,
   plus regression guards for quote/`${IFS}`/ANSI-C normalization), and
-  bash-level rule-tester checks in `tests/functional-suite.sh`.  The
-  suite runs them with the PCRE2 build; the POSIX fallback build passes
-  the same suite.
+  bash-level checks in `tests/functional-suite.sh` for the rule tester
+  (glob + whitelist verdicts), the `tools/test-rule.php` wrapper
+  (rules/whitelist/file passthrough, normalization, verdict) and the
+  `examples/` packs (zero load warnings).  The suite runs them with the
+  PCRE2 build; the POSIX fallback build passes the same suite.
+- Verified on real builds of PHP 8.3 (NTS, PCRE2 and POSIX engines) and
+  PHP 7.4.33 (NTS, PCRE2), including a direct reproduction of the
+  PHP 7 `-r ''` exit-254 behaviour with and without the extension.
 - `tests/test_notifier_unit.py`: new `TestJsonLogFormat` and
   `TestWebhookProviders` test classes (26 tests total, up from 14).
 

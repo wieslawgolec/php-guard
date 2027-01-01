@@ -20,6 +20,15 @@ if (!extension_loaded('guard')) {
     exit(0);
 }
 
+/* The test parses the JSON lines with ext/json.  The extension's JSON
+ * writer is C-side and needs nothing, but some minimal PHP builds
+ * (e.g. --disable-all source builds without ext/json) cannot run the
+ * assertions — skip rather than fail there. */
+if (!function_exists('json_decode')) {
+    echo "SKIP: ext/json not available (assertions need json_decode)\n";
+    exit(0);
+}
+
 $rules_path     = ini_get('guard.rules_file');
 $whitelist_path = ini_get('guard.whitelist_file');
 $log_path       = ini_get('guard.log_file');

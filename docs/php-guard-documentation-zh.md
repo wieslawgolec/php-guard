@@ -149,7 +149,7 @@ sudo chmod 0755 /etc/php-guard/8.6/policy.d
 - 默认 `whitelist.conf`，安装到 `/etc/php-guard/<版本>/whitelist.conf`（无激活条目 — fail-closed）
 - logrotate 配置片段，安装到 `/etc/logrotate.d/php<版本>-guard`（每日轮转，保留 14 份，压缩；如运行 PHP-FPM 请取消 `postrotate` 钩子的注释）
 - fail2ban 过滤器，安装到 `/etc/fail2ban/filter.d/php<版本>-guard.conf`（按版本安装，如同 logrotate 片段；可用于封禁产生 BLOCK 事件的主机 — 参见"syslog 通道与 fail2ban"）
-- 企业微信通知器材料，位于 `/usr/share/php-guard/<版本>/`（`guard-notifier.py`、模板化的 `notifier.env.example`、`php<版本>-guard-notifier.service` 单元以及 `install-notifier.sh`）— 在运行安装器之前，`/etc` 中不会出现任何与通知器相关的内容，也不会启用任何服务；参见[以 systemd 服务安装](#以-systemd-服务安装ubuntu-软件包)
+- 企业微信通知器材料，位于 `/usr/share/php-guard/<版本>/`（`guard-notifier.py`、模板化的 `notifier.env.example`、`php<版本>-guard-webhook-notifier.service` 单元以及 `install-notifier.sh`）— 在运行安装器之前，`/etc` 中不会出现任何与通知器相关的内容，也不会启用任何服务；参见[以 systemd 服务安装](#以-systemd-服务安装ubuntu-软件包)
 - postinst 通过 `phpenmod` 为所有 SAPI 启用模块
 - prerm 通过 `phpdismod` 禁用模块
 
@@ -584,7 +584,7 @@ fail2ban 本身不是软件包依赖：只有在你启用 jail 时过滤器才�
 |------|---------|
 | `guard-notifier.py` | 通知器脚本（opt-in 时安装到 `/etc/php-guard/<版本>/`） |
 | `notifier.env.example` | 示例配置（opt-in 时安装为 `notifier.env`；`@PHP_VER@` 占位符在软件包构建时替换） |
-| `php<版本>-guard-notifier.service` | systemd 单元，按此 PHP 版本渲染 |
+| `php<版本>-guard-webhook-notifier.service` | systemd 单元，按此 PHP 版本渲染 |
 | `install-notifier.sh` | 安装器/卸载器 |
 
 在**软件包安装之后**安装通知器（以 PHP 8.6 为例）：
@@ -597,15 +597,15 @@ sudo /usr/share/php-guard/8.6/install-notifier.sh
 
 - `/etc/php-guard/8.6/guard-notifier.py` — 通知器脚本（模式 0755）；
 - `/etc/php-guard/8.6/notifier.env` — 配置，仅在首次安装时从示例复制（模式 0600 — 存放你的 webhook 密钥；重新运行安装器永远不会覆盖它）；
-- `/etc/systemd/system/php8.6-guard-notifier.service` — 单元（位于 `/etc/systemd/system`，因为它是本地管理的单元，不同于位于 `/usr/lib/systemd/system` 的 `php8.6-fpm.service`）— **安装为禁用状态**；不会自动启用或启动任何东西。
+- `/etc/systemd/system/php8.6-guard-webhook-notifier.service` — 单元（位于 `/etc/systemd/system`，因为它是本地管理的单元，不同于位于 `/usr/lib/systemd/system` 的 `php8.6-fpm.service`）— **安装为禁用状态**；不会自动启用或启动任何东西。
 
-安装器随后打印信息和后续步骤的命令：编辑配置、发送测试消息，以及 `systemctl enable --now php8.6-guard-notifier`。
+安装器随后打印信息和后续步骤的命令：编辑配置、发送测试消息，以及 `systemctl enable --now php8.6-guard-webhook-notifier`。
 
 单元内容：
 
 ```ini
 [Unit]
-Description=php8.6-guard WeCom Webhook Notifier
+Description=php8.6-guard Webhook Notifier
 Documentation=https://github.com/wieslawgolec/php-guard#readme
 After=network.target
 
@@ -647,8 +647,8 @@ sudo python3 /etc/php-guard/8.6/guard-notifier.py --test    # 每个已配置 we
 服务在执行任何操作之前会检查配置：缺失、为空或仍是占位符的 `WECOM_URL_BLOCK`，或任何无效的 webhook URL（非 `https`、带凭据、主机不在 `NOTIFIER_ALLOWED_WEBHOOK_HOSTS` 内），会使通知器把问题打印到 stderr（→ journal）并以退出码 **2** 结束。单元设置 `RestartPreventExitStatus=2`，它针对该退出码停止 `Restart=always` — 因此在配置好之前启动服务只会报告一次问题并保持停止，而不是每 5 秒重启循环：
 
 ```bash
-sudo systemctl start php8.6-guard-notifier
-journalctl -u php8.6-guard-notifier     # 显示需要修复的确切内容
+sudo systemctl start php8.6-guard-webhook-notifier
+journalctl -u php8.6-guard-webhook-notifier     # 显示需要修复的确切内容
 ```
 
 配置修复后（`--check` 通过、`--test` 成功），`systemctl start`（或 `enable --now`）正常运行守护进程。任何其他退出（崩溃、`SIGKILL` 等）仍会像以前一样在 `RestartSec=5` 后重启。
@@ -656,12 +656,12 @@ journalctl -u php8.6-guard-notifier     # 显示需要修复的确切内容
 #### 服务管理
 
 ```bash
-sudo systemctl start    php8.6-guard-notifier
-sudo systemctl stop     php8.6-guard-notifier
-sudo systemctl restart  php8.6-guard-notifier
-sudo systemctl status   php8.6-guard-notifier
-sudo systemctl enable   php8.6-guard-notifier    # 开机自启
-sudo systemctl disable  php8.6-guard-notifier    # 不开机自启
+sudo systemctl start    php8.6-guard-webhook-notifier
+sudo systemctl stop     php8.6-guard-webhook-notifier
+sudo systemctl restart  php8.6-guard-webhook-notifier
+sudo systemctl status   php8.6-guard-webhook-notifier
+sudo systemctl enable   php8.6-guard-webhook-notifier    # 开机自启
+sudo systemctl disable  php8.6-guard-webhook-notifier    # 不开机自启
 ```
 
 #### 升级与移除

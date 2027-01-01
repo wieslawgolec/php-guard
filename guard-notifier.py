@@ -522,7 +522,7 @@ def fatal_config(errs) -> None:
 # hints printed by --check / --test; "<version>" for a non-installed copy.
 _DIR_VER = os.path.basename(SCRIPT_DIR)
 PHP_MM = _DIR_VER if re.fullmatch(r"\d+\.\d+", _DIR_VER) else "<version>"
-SERVICE_NAME = f"php{PHP_MM}-guard-notifier"
+SERVICE_NAME = f"php{PHP_MM}-guard-webhook-notifier"
 
 @dataclass
 class Event:

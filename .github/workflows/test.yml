@@ -407,7 +407,7 @@ jobs:
           awk -v php_ver="$PHP_VER" '{ gsub(/@PHP_VER@/, php_ver); print }' \
             notifier.env.example > "$stage/notifier.env.example"
           awk -v php_ver="$PHP_VER" '{ gsub(/@PHP_VER@/, php_ver); print }' \
-            packaging/notifier.service.in > "$stage/php${PHP_VER}-guard-notifier.service"
+            packaging/notifier.service.in > "$stage/php${PHP_VER}-guard-webhook-notifier.service"
           awk -v php_ver="$PHP_VER" '{ gsub(/@PHP_VER@/, php_ver); print }' \
             packaging/install-notifier.sh > "$stage/install-notifier.sh"
           chmod 0755 "$stage/install-notifier.sh"
@@ -420,11 +420,11 @@ jobs:
           done
 
           grep -q "EnvironmentFile=-/etc/php-guard/${PHP_VER}/notifier.env" \
-            "$stage/php${PHP_VER}-guard-notifier.service"
+            "$stage/php${PHP_VER}-guard-webhook-notifier.service"
           grep -q "ExecStart=/usr/bin/python3 /etc/php-guard/${PHP_VER}/guard-notifier.py" \
-            "$stage/php${PHP_VER}-guard-notifier.service"
+            "$stage/php${PHP_VER}-guard-webhook-notifier.service"
           grep -q "RestartPreventExitStatus=2" \
-            "$stage/php${PHP_VER}-guard-notifier.service"
+            "$stage/php${PHP_VER}-guard-webhook-notifier.service"
           grep -q "/var/log/php${PHP_VER}-guard.log" \
             "$stage/notifier.env.example"
 
@@ -432,14 +432,15 @@ jobs:
 
           # systemd unit syntax check (verify tolerates the missing
           # EnvironmentFile target because the unit uses the '-' prefix)
-          systemd-analyze verify "$stage/php${PHP_VER}-guard-notifier.service"
+          systemd-analyze verify "$stage/php${PHP_VER}-guard-webhook-notifier.service"
           echo "OK: rendered notifier payload verified"
 
-      - name: Installer end-to-end — disabled unit, no restart loop, remove
+      - name: Installer end-to-end — disabled unit, no restart loop, legacy migration, remove
         run: |
           set -euo pipefail
           PHP_VER=8.6
-          UNIT="php${PHP_VER}-guard-notifier.service"
+          UNIT="php${PHP_VER}-guard-webhook-notifier.service"
+          LEGACY_UNIT="php${PHP_VER}-guard-notifier.service"
 
           sudo mkdir -p "/usr/share/php-guard/${PHP_VER}"
           sudo cp usr/share/php-guard/${PHP_VER}/* "/usr/share/php-guard/${PHP_VER}/"
@@ -476,6 +477,22 @@ jobs:
           sudo "/usr/share/php-guard/${PHP_VER}/install-notifier.sh" | tee /tmp/reinstall.out
           grep -q "kept existing config" /tmp/reinstall.out
           sudo grep -q "# operator edit" "/etc/php-guard/${PHP_VER}/notifier.env"
+
+          # legacy migration: simulate a <= 0.0.4-alpha system whose old
+          # php<ver>-guard-notifier.service is still installed and ENABLED,
+          # then re-run the installer — the legacy unit must be removed and
+          # the renamed service must take over its enabled state
+          sudo cp "/etc/systemd/system/${UNIT}" "/etc/systemd/system/${LEGACY_UNIT}"
+          sudo systemctl enable "$LEGACY_UNIT" >/dev/null
+          sudo "/usr/share/php-guard/${PHP_VER}/install-notifier.sh" | tee /tmp/migrate.out
+          grep -q "migrated legacy unit" /tmp/migrate.out
+          if [ -e "/etc/systemd/system/${LEGACY_UNIT}" ]; then
+            echo "::error::legacy unit still present after migration"; exit 1
+          fi
+          state="$(systemctl is-enabled "$UNIT" 2>/dev/null || true)"
+          [ "$state" = "enabled" ] || { echo "::error::renamed unit is-enabled='$state', want 'enabled' after migration"; exit 1; }
+          # restore the disabled baseline for the remove step below
+          sudo systemctl disable "$UNIT" >/dev/null
 
           # remove: stops/disables, removes unit + script, KEEPS the config
           sudo "/usr/share/php-guard/${PHP_VER}/install-notifier.sh" remove | tee /tmp/remove.out

@@ -55,7 +55,7 @@ f2b_rel="etc/fail2ban/filter.d/php${ver}-guard.conf"
 share_rel="usr/share/php-guard/${ver}"
 npy_rel="${share_rel}/guard-notifier.py"
 env_rel="${share_rel}/notifier.env.example"
-svc_rel="${share_rel}/php${ver}-guard-notifier.service"
+svc_rel="${share_rel}/php${ver}-guard-webhook-notifier.service"
 inst_rel="${share_rel}/install-notifier.sh"
 
 for rel in "$so_rel" "$ini_rel" "$rules_rel" "$whitelist_rel" "$rot_rel" "$f2b_rel" \

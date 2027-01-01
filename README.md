@@ -191,7 +191,7 @@ Rule matching uses libpcre2-8 (JIT) when the build host provides it — the same
 sudo /usr/share/php-guard/8.6/install-notifier.sh
 # edit /etc/php-guard/8.6/notifier.env, then:
 sudo python3 /etc/php-guard/8.6/guard-notifier.py --test
-sudo systemctl enable --now php8.6-guard-notifier
+sudo systemctl enable --now php8.6-guard-webhook-notifier
 ```
 
 The notifier daemon tails the guard log asynchronously — it adds nothing to the PHP request path and parses both the text and JSON log formats.

@@ -144,7 +144,7 @@ sudo apt-get install php8.6-guard
 - Default `whitelist.conf` into `/etc/php-guard/<version>/whitelist.conf` (no active entries — fail-closed)
 - A logrotate snippet into `/etc/logrotate.d/php<version>-guard` (daily, keep 14, compress; edit the `postrotate` hook if you run PHP-FPM)
 - A fail2ban filter into `/etc/fail2ban/filter.d/php<version>-guard.conf` (per-version, like the logrotate snippet; enables banning hosts that produce BLOCK events — see "Syslog channel and fail2ban")
-- The WeCom notifier material under `/usr/share/php-guard/<version>/` (`guard-notifier.py`, a templated `notifier.env.example`, the `php<version>-guard-notifier.service` unit and `install-notifier.sh`) — nothing notifier-related goes into `/etc` and no service is enabled until you run the installer; see [Installing as a systemd service](#installing-as-a-systemd-service-ubuntu-packages)
+- The WeCom notifier material under `/usr/share/php-guard/<version>/` (`guard-notifier.py`, a templated `notifier.env.example`, the `php<version>-guard-webhook-notifier.service` unit and `install-notifier.sh`) — nothing notifier-related goes into `/etc` and no service is enabled until you run the installer; see [Installing as a systemd service](#installing-as-a-systemd-service-ubuntu-packages)
 - postinst enables the module for all SAPIs via `phpenmod`
 - prerm disables it via `phpdismod`
 
@@ -592,7 +592,7 @@ service is enabled or started. The package ships the raw material under
 |------|---------|
 | `guard-notifier.py` | the notifier script (installed into `/etc/php-guard/<version>/` on opt-in) |
 | `notifier.env.example` | sample configuration (installed as `notifier.env` on opt-in; `@PHP_VER@` placeholders are substituted at package build time) |
-| `php<version>-guard-notifier.service` | the systemd unit, rendered for this PHP version |
+| `php<version>-guard-webhook-notifier.service` | the systemd unit, rendered for this PHP version |
 | `install-notifier.sh` | the installer/remover |
 
 To install the notifier **after** the package is installed (example for PHP 8.6):
@@ -605,15 +605,15 @@ On success it installs:
 
 - `/etc/php-guard/8.6/guard-notifier.py` — the notifier script (mode 0755);
 - `/etc/php-guard/8.6/notifier.env` — the configuration, copied from the sample on first install only (mode 0600 — it holds your webhook keys; re-running the installer never overwrites it);
-- `/etc/systemd/system/php8.6-guard-notifier.service` — the unit (`/etc/systemd/system` because it is a locally administered unit, unlike `php8.6-fpm.service` which lives in `/usr/lib/systemd/system`) — **installed disabled**; nothing is enabled or started automatically.
+- `/etc/systemd/system/php8.6-guard-webhook-notifier.service` — the unit (`/etc/systemd/system` because it is a locally administered unit, unlike `php8.6-fpm.service` which lives in `/usr/lib/systemd/system`) — **installed disabled**; nothing is enabled or started automatically.
 
-The installer then prints the information and the commands for the next steps: edit the configuration, send a test message, and `systemctl enable --now php8.6-guard-notifier`.
+The installer then prints the information and the commands for the next steps: edit the configuration, send a test message, and `systemctl enable --now php8.6-guard-webhook-notifier`.
 
 The unit content:
 
 ```ini
 [Unit]
-Description=php8.6-guard WeCom Webhook Notifier
+Description=php8.6-guard Webhook Notifier
 Documentation=https://github.com/wieslawgolec/php-guard#readme
 After=network.target
 
@@ -655,8 +655,8 @@ A webhook URL still containing the sample placeholder (`…key=YOUR_…_KEY`) co
 The service checks its configuration before doing anything: a missing, empty or still-placeholder `WECOM_URL_BLOCK`, or any invalid webhook URL (non-`https`, credentials, host outside `NOTIFIER_ALLOWED_WEBHOOK_HOSTS`), makes the notifier print the problem to stderr (→ the journal) and exit with code **2**. The unit sets `RestartPreventExitStatus=2`, which stops `Restart=always` for that exit code — so starting the service before it is configured reports the problem once and stays stopped instead of restart-looping every 5 seconds:
 
 ```bash
-sudo systemctl start php8.6-guard-notifier
-journalctl -u php8.6-guard-notifier     # shows exactly what to fix
+sudo systemctl start php8.6-guard-webhook-notifier
+journalctl -u php8.6-guard-webhook-notifier     # shows exactly what to fix
 ```
 
 Once the configuration is fixed (`--check` passes, `--test` succeeds), `systemctl start` (or `enable --now`) runs the daemon normally. Any other exit (crash, `SIGKILL`, …) still restarts after `RestartSec=5` as before.
@@ -664,12 +664,12 @@ Once the configuration is fixed (`--check` passes, `--test` succeeds), `systemct
 #### Managing the service
 
 ```bash
-sudo systemctl start    php8.6-guard-notifier
-sudo systemctl stop     php8.6-guard-notifier
-sudo systemctl restart  php8.6-guard-notifier
-sudo systemctl status   php8.6-guard-notifier
-sudo systemctl enable   php8.6-guard-notifier    # start at boot
-sudo systemctl disable  php8.6-guard-notifier    # do not start at boot
+sudo systemctl start    php8.6-guard-webhook-notifier
+sudo systemctl stop     php8.6-guard-webhook-notifier
+sudo systemctl restart  php8.6-guard-webhook-notifier
+sudo systemctl status   php8.6-guard-webhook-notifier
+sudo systemctl enable   php8.6-guard-webhook-notifier    # start at boot
+sudo systemctl disable  php8.6-guard-webhook-notifier    # do not start at boot
 ```
 
 #### Upgrades and removal

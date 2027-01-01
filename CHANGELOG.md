@@ -144,6 +144,23 @@ All notable changes to php-guard are documented here. Format follows
   `test_all_ok` notice are provider-neutral now (translated in all
   three languages).
 
+- **The notifier systemd unit is renamed** from
+  `php<ver>-guard-notifier.service` (WeCom-only era) to
+  `php<ver>-guard-webhook-notifier.service`, with a provider-neutral
+  description (`php<ver>-guard Webhook Notifier`).  An operator
+  upgrading from <= 0.0.4-alpha keeps the old unit installed and
+  possibly enabled/running, so the rename is migrated, not just
+  shipped: both the deb `postinst` (package upgrade) and
+  `install-notifier.sh` (manual re-install) now detect the legacy
+  unit, record its enabled/running state, stop/disable and remove it,
+  install the renamed unit, and restore the same activation state —
+  the two units can never coexist or fight over the same
+  `/etc/php-guard/<ver>/` script and `notifier.env`.  Unconfigured
+  (installed-disabled) legacy units are migrated the same way.
+  `install-notifier.sh remove` also cleans up a leftover legacy unit.
+  The `--check`/`--test` service-name hints (`SERVICE_NAME`) and the
+  documentation (EN/PL/ZH, README, APT-INSTALL) use the new name.
+
 - **README restructured as an onboarding guide.**  Badges, a 30-second
   quick start (install → verify with `php -m | grep guard` → first
   block → offline test), a "What it looks like" section with real LOG /

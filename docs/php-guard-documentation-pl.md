@@ -150,7 +150,7 @@ sudo chmod 0755 /etc/php-guard/8.6/policy.d
 - Domyślny `whitelist.conf` w `/etc/php-guard/<wersja>/whitelist.conf` (bez aktywnych wpisów — fail-closed)
 - Snippet logrotate w `/etc/logrotate.d/php<wersja>-guard` (codziennie, zachowaj 14, kompresja; odkomentuj hook `postrotate`, jeśli używasz PHP-FPM)
 - Filtr fail2ban w `/etc/fail2ban/filter.d/php<wersja>-guard.conf` (per wersja, jak snippet logrotate; pozwala banować hosty generujące zdarzenia BLOCK — patrz „Kanał syslog i fail2ban")
-- Materiały notifiera WeCom pod `/usr/share/php-guard/<wersja>/` (`guard-notifier.py`, templatowany `notifier.env.example`, jednostka `php<wersja>-guard-notifier.service` oraz `install-notifier.sh`) — dopóki nie uruchomisz instalatora, nic związanego z notifierem nie trafia do `/etc` i żadna usługa nie jest włączana; patrz [Instalacja jako usługa systemd](#instalacja-jako-usługa-systemd-paczki-ubuntu)
+- Materiały notifiera WeCom pod `/usr/share/php-guard/<wersja>/` (`guard-notifier.py`, templatowany `notifier.env.example`, jednostka `php<wersja>-guard-webhook-notifier.service` oraz `install-notifier.sh`) — dopóki nie uruchomisz instalatora, nic związanego z notifierem nie trafia do `/etc` i żadna usługa nie jest włączana; patrz [Instalacja jako usługa systemd](#instalacja-jako-usługa-systemd-paczki-ubuntu)
 - postinst włącza moduł dla wszystkich SAPI przez `phpenmod`
 - prerm wyłącza go przez `phpdismod`
 
@@ -585,7 +585,7 @@ Notifier **nie jest domyślnie częścią paczki deb**. Zwykłe `apt install php
 |------|---------|
 | `guard-notifier.py` | skrypt notifiera (instalowany do `/etc/php-guard/<wersja>/` przy opt-in) |
 | `notifier.env.example` | przykładowa konfiguracja (instalowana jako `notifier.env` przy opt-in; placeholdery `@PHP_VER@` są podstawiane w czasie budowy paczki) |
-| `php<wersja>-guard-notifier.service` | jednostka systemd, wyrenderowana dla tej wersji PHP |
+| `php<wersja>-guard-webhook-notifier.service` | jednostka systemd, wyrenderowana dla tej wersji PHP |
 | `install-notifier.sh` | instalator/remove |
 
 Aby zainstalować notifier **po** instalacji paczki (przykład dla PHP 8.6):
@@ -598,15 +598,15 @@ Po sukcesie instaluje:
 
 - `/etc/php-guard/8.6/guard-notifier.py` — skrypt notifiera (tryb 0755);
 - `/etc/php-guard/8.6/notifier.env` — konfigurację, kopiowaną z przykładu tylko przy pierwszej instalacji (tryb 0600 — trzyma twoje klucze webhooków; ponowne uruchomienie instalatora nigdy jej nie nadpisuje);
-- `/etc/systemd/system/php8.6-guard-notifier.service` — jednostkę (`/etc/systemd/system`, bo to lokalnie administrowana jednostka, w odróżnieniu od `php8.6-fpm.service`, który żyje w `/usr/lib/systemd/system`) — **zainstalowaną wyłączoną**; nic nie jest automatycznie włączane ani uruchamiane.
+- `/etc/systemd/system/php8.6-guard-webhook-notifier.service` — jednostkę (`/etc/systemd/system`, bo to lokalnie administrowana jednostka, w odróżnieniu od `php8.6-fpm.service`, który żyje w `/usr/lib/systemd/system`) — **zainstalowaną wyłączoną**; nic nie jest automatycznie włączane ani uruchamiane.
 
-Instalator następnie wypisuje informację i komendy na kolejne kroki: edycja konfiguracji, wysłanie wiadomości testowej i `systemctl enable --now php8.6-guard-notifier`.
+Instalator następnie wypisuje informację i komendy na kolejne kroki: edycja konfiguracji, wysłanie wiadomości testowej i `systemctl enable --now php8.6-guard-webhook-notifier`.
 
 Treść jednostki:
 
 ```ini
 [Unit]
-Description=php8.6-guard WeCom Webhook Notifier
+Description=php8.6-guard Webhook Notifier
 Documentation=https://github.com/wieslawgolec/php-guard#readme
 After=network.target
 
@@ -648,8 +648,8 @@ URL webhooka wciąż zawierający placeholder z przykładu (`…key=YOUR_…_KEY
 Usługa sprawdza konfigurację przed jakimkolwiek działaniem: brakujący, pusty lub wciąż placeholderowy `WECOM_URL_BLOCK`, albo każdy niepoprawny URL webhooka (nie-`https`, poświadczenia, host poza `NOTIFIER_ALLOWED_WEBHOOK_HOSTS`), sprawia, że notifier wypisuje problem na stderr (→ do journal) i kończy kodem **2**. Jednostka ustawia `RestartPreventExitStatus=2`, co zatrzymuje `Restart=always` dla tego kodu wyjścia — więc uruchomienie usługi przed skonfigurowaniem raportuje problem raz i pozostaje zatrzymana zamiast restartować się w pętli co 5 sekund:
 
 ```bash
-sudo systemctl start php8.6-guard-notifier
-journalctl -u php8.6-guard-notifier     # pokazuje dokładnie, co poprawić
+sudo systemctl start php8.6-guard-webhook-notifier
+journalctl -u php8.6-guard-webhook-notifier     # pokazuje dokładnie, co poprawić
 ```
 
 Gdy konfiguracja zostanie poprawiona (`--check` przechodzi, `--test` się udaje), `systemctl start` (lub `enable --now`) normalnie uruchamia demona. Każde inne wyjście (crash, `SIGKILL`, …) nadal restartuje po `RestartSec=5` jak wcześniej.
@@ -657,12 +657,12 @@ Gdy konfiguracja zostanie poprawiona (`--check` przechodzi, `--test` się udaje)
 #### Zarządzanie usługą
 
 ```bash
-sudo systemctl start    php8.6-guard-notifier
-sudo systemctl stop     php8.6-guard-notifier
-sudo systemctl restart  php8.6-guard-notifier
-sudo systemctl status   php8.6-guard-notifier
-sudo systemctl enable   php8.6-guard-notifier    # start przy boot
-sudo systemctl disable  php8.6-guard-notifier    # nie startuj przy boot
+sudo systemctl start    php8.6-guard-webhook-notifier
+sudo systemctl stop     php8.6-guard-webhook-notifier
+sudo systemctl restart  php8.6-guard-webhook-notifier
+sudo systemctl status   php8.6-guard-webhook-notifier
+sudo systemctl enable   php8.6-guard-webhook-notifier    # start przy boot
+sudo systemctl disable  php8.6-guard-webhook-notifier    # nie startuj przy boot
 ```
 
 #### Aktualizacje i usunięcie

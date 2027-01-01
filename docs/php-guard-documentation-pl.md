@@ -217,6 +217,9 @@ guard.error_log_hook=0
 guard.log_request_vars=0
 guard.redact_putenv=1
 guard.log_channel=file
+guard.log_format=text
+guard.include_filter=
+guard.test_rule=
 ```
 
 Wszystkie ustawienia są `PHP_INI_SYSTEM`. Nadpisania per katalog realizowane przez polityki.
@@ -241,6 +244,9 @@ Domyślne wartości:
 - `guard.log_request_vars` → `0` (wyłączone; `1` przechwytuje `$_GET`/`$_POST`/`$_COOKIE` na liniach BLOCK)
 - `guard.redact_putenv` → `1` (włączone; `1` zastępuje w logu wartość argumentów `putenv()` o wyglądającej na sekret nazwie jej kształtem ERE, `0` loguje wartości verbatim — dopasowanie zawsze widzi surowy argument)
 - `guard.log_channel` → `file` (`file` / `syslog` / `both`)
+- `guard.log_format` → `text` (historyczny format pipe/tab; `json` zapisuje jeden obiekt JSON na linię — patrz Format logu)
+- `guard.include_filter` → puste (wyłączone; lista prefiksów ścieżek po przecinku — plus specjalny wpis `://` oznaczający „dowolny stream wrapper" — zawężająca hook widoczności `guard.include_hook` do interesujących include, np. `/tmp/,/dev/shm,php://,://`)
+- `guard.test_rule` → puste (wyłączone; tylko CLI/phpdbg — offline tester reguł, patrz niżej)
 
 `guard.empty_rules_action` kontroluje, co się dzieje w trybie `block_pattern`, gdy nie załadowano użytecznych reguł (**domyślnie `block`** — fail-closed):
 
@@ -275,6 +281,35 @@ Domyślne wartości:
 | pusta wartość | `(redacted:empty)` |
 
 Przechwycenia dłuższe niż 4096 bajtów używają otwartego przedziału (`{4096,}`), ponieważ wartość mogła zostać ucięta przez `guard.max_arg_length`. Wartości z białymi znakami lub znakami nieprintowalnymi dostają `[^[:space:]]{N}` / `.{N}`. Klucz jest traktowany jako sekret, gdy jego nazwa po sprowadzeniu do małych liter zawiera jedno z `password`, `passwd`, `pwd`, `pass`, `secret`, `token`, `apikey`, `api_key`, `auth`, `authorization`, `credential`, `private`, `session`, `sessid`, `csrf`, `key`, `jwt`, `preload` (dopasowanie podłańcuchowe celowo — `monkey` też jest redagowane) lub ma 256 znaków lub więcej. Przy `guard.redact_putenv=1` ten sam test jest stosowany do **nazwy** zmiennej w argumencie `putenv("NAME=VALUE")`: `putenv("SECRET=abc123")` jest logowane jako `SECRET=[A-Za-z0-9]{6}`, a reguły nadal widzą `SECRET=abc123`. Ustaw `guard.redact_putenv=0`, aby logować wartości `putenv()` verbatim.
+
+`guard.log_format` — format linii kanału plikowego. `text` (domyślny) zachowuje historyczny układ pipe/tab bajt po bajcie. `json` zapisuje jeden obiekt JSON na linię z tymi samymi polami, typowanymi (`pid` i `line` to liczby; nieobecne pola żądania to `null`) — stworzony dla log shipperów (Filebeat/Vector/fluent-bit) i pipeline'ów SIEM preferujących rekordy strukturalne zamiast dzielenia po `" | "`. Kanał syslog pozostaje bez zmian. Dostarczany demon notifiera parsuje oba formaty.
+
+`guard.include_filter` — opt-in szybki prefiltr dla hooka widoczności `guard.include_hook`. Aplikacje frameworkowe dołączają setki plików na żądanie; z ustawionym filtrem każda ścieżka, która nie zaczyna się od jednego ze skonfigurowanych prefiksów — lub, w przypadku specjalnego wpisu `://`, nie zawiera markera stream wrappera — pomija skan wskaźników, ewaluację reguł include i zapis logu w całości. Przykład:
+
+```ini
+guard.include_hook=1
+guard.include_filter=/tmp/,/dev/shm,/proc/,php://,data://,://
+```
+
+Wpisy to prefiksy ścieżek/wrapperów (`/tmp/` pasuje do `/tmp/staging/x.php`; `php://` pasuje do `php://input`); wpis `://` pasuje do dowolnego stream wrappera gdziekolwiek w ścieżce. Pusty (domyślnie) zachowuje poprzednie zachowanie: każda dołączana ścieżka jest sprawdzana. Filtr tylko zawęża to, co jest *logowane* — nigdy nie blokuje, a hooki rodziny exec pozostają bez wpływu.
+
+`guard.test_rule` — offline tester reguł, tylko CLI/phpdbg. Ustawiony na `<funkcja> <argumenty>`, guard wypisuje przy starcie żądania, które załadowane reguły i wpisy whitelisty pasują do przykładowego wywołania (surowego i shell-znormalizowanego) oraz co zrobiłby każdy tryb pracy, po czym wymusza `guard.mode=none` na resztę żądania:
+
+```bash
+php -d extension=guard.so \
+     -d guard.rules_file=/etc/php-guard/8.6/rules.conf \
+     -d 'guard.test_rule=exec rm -rf ${IFS}/tmp' -r '1;'
+```
+
+Ładunek `-r` musi być niepusty (`1;` to instrukcja no-op): PHP 7.0–7.4 kończą się statusem 254, gdy kod `-r` kompiluje się do NULL op-array, co pusty string zawsze produkuje na tych wersjach. `guard.test_rule_file` opcjonalnie dostarcza kontekst pliku, wobec którego dopasowywane są reguły z warunkiem `file=` (plik, z którego wywołanie by nastąpiło). Przyjaźniejszy front-end to `tools/test-rule.php` (patrz [Repository Contents](../README.md#repository-contents) w README):
+
+```bash
+php tools/test-rule.php --func=exec --args="c'u'rl http://10.0.0.1/x" \
+    --rules=examples/paranoid-read-only.rules.conf \
+    --file=/var/www/html/index.php
+```
+
+Cytuj wartość (`-d 'guard.test_rule="…"'`), gdy zawiera `|` lub `&` — PHP parsuje niecytowane wartości `-d` jako wyrażenia INI. Na web SAPI ustawienie jest odrzucane z ostrzeżeniem startowym i całkowicie ignorowane, więc zabłąkany wpis w `php.ini` nigdy nie wyłączy guarda na produkcyjnej puli.
 
 ## Polityki katalogów
 
@@ -405,11 +440,17 @@ Takie ograniczone renderowanie czyni `proc_open(['/bin/sh','-c',$cmd])` i `pcntl
 - pojedyncze i podwójne cudzysłowy są usuwane (`c'a't /etc/passwd` → `cat /etc/passwd`);
 - sekwencje ucieczki `\x` hex, ósemkowe i ANSI-C `$'…'` są dekodowane (`$'ca\x74'` → `cat`);
 - `${IFS}` i gołe `$IFS` są rozwijane do spacji (`cat${IFS}/etc/passwd` → `cat /etc/passwd`);
-- niecudzysłowowe znaki nowej linii, CR i tabulacje są zwijane do spacji.
+- niecudzysłowowe znaki nowej linii, CR i tabulacje są zwijane do spacji;
+- **wildcard globs w słowach będących ścieżkami bezwzględnymi są rozwijane względem systemu plików** tak, jak zrobiłaby to wykonująca powłoka (`/b?n/c?t` → `/bin/cat`), więc reguła na realną binarkę łapie obfuskowane wywołanie; wiele trafień rozwija się do listy połączonej spacjami w porządku leksykograficznym (powłoki sortują rozwinięcie nazw ścieżek; tu użyto porządku bajtów, więc wynik jest deterministyczny między systemami plików i locale), a słowa, których globy nie mają trafień (lub przekraczają ograniczony skan), zachowują formę literalną;
+- **inline tokeny base64 są dekodowane, gdy komenda przechodzi rurą przez dekoder base64** (`echo <b64>|base64 -d|sh`): zdekodowany, printowalny ładunek jest dołączany do znormalizowanej kopii, więc reguły dopasowują to, co powłoka faktycznie wykona, a nie tylko szyfrogram.
+
+Oba dodatki tylko *dodają* kandydatów dopasowania dla silnika reguł (fail-safe: więcej blokowania, nigdy mniej) i działają wewnątrz istniejącego pojedynczego przebiegu normalizacji — kilka mikrosekund na zimnej ścieżce wywołania wykonania procesu, które już płaci `fork`/`execve`.
 
 Jeśli reguła trafi surową lub znormalizowaną formę, wywołanie jest blokowane. Zamyka to klasyczne obejścia przez cudzysłowy i `${IFS}` dla tych funkcji — pozostaje jednak heurystyką best-effort, nie gwarancją (patrz Uwagi dotyczące bezpieczeństwa).
 
 Cały stringified string argumentów (surowy i znormalizowany) jest ograniczony przez `guard.max_arg_length`.
+
+**Silnik dopasowania reguł.** Reguły kompilują się z PCRE2 (JIT), gdy host budowy ma libpcre2-8 — tę samą bibliotekę, którą PHP 7.3+ już ładuje w buildach dystrybucyjnych, więc matcher JIT zwykle wyprzedza glibc `regexec()` bez dodatkowych stron bibliotek. `--disable-guard-pcre2` (lub host budowy bez nagłówka/biblioteki) kompiluje nietkniętą ścieżkę POSIX ERE; gramatyka i semantyka reguł są identyczne w obu przypadkach, a `php -i` pokazuje aktywny silnik.
 
 ## Format logu
 
@@ -440,6 +481,19 @@ Wartości specjalne w ostatnim polu:
 - `action` to jedno z `BLOCK`, `LOG`, `ALLOW`, `NONE` albo syntetyczne `TRUNCATED` (osiągnięto limit linii na żądanie).
 - `rule` może być syntetyczna: `(no_rules)` (pusty ruleset w trybie `block_pattern`) lub `(oversize_args)` (przechwycenie argumentu przekroczyło `guard.max_arg_length` i wywołanie fail-closed).
 - Przechwycenie ucięte przez `guard.max_arg_length` kończy się literalnym znacznikiem ` ...[guard:TRUNCATED]`.
+
+### Linie logu JSON (guard.log_format=json)
+
+`guard.log_format=json` zapisuje te same informacje jako jeden obiekt JSON na linię, dla log shipperów i pipeline'ów SIEM preferujących rekordy strukturalne:
+
+```json
+{"ts":"2026-12-24T15:00:00.123Z","pid":12345,"request_id":"…","ip":"192.168.1.100","host":"example.com","uri":"/index.php","method":"GET","user_agent":"Mozilla/5.0","func":"exec","args":"ls | grep foo","file":"/var/www/app.php","line":42,"action":"BLOCK","rule":"\\b(rm|curl)\\b","backtrace":"…","request_vars":null,"referer":null}
+```
+
+- Każda linia niesie **ten sam zestaw kluczy**: `ts`, `pid`, `request_id`, `ip`, `host`, `uri`, `method`, `user_agent`, `func`, `args`, `file`, `line`, `action`, `rule`, `backtrace`, `request_vars`, `referer`.
+- `pid` i `line` to liczby JSON; pola żądania nieobecne dla danego SAPI (uruchomienia CLI, brakujące nagłówki) to `null` zamiast `-`; `backtrace`/`request_vars` to `null`, gdy nic nie przechwycono, a `""` odpowiada pustemu polu reguły formatu tekstowego.
+- Wartości pól to wartości **surowe** z escapowaniem stringów JSON (`"`, `\`, znaki kontrolne jako `\n`/`\u00XX`); bajty ≥ 0x80 przechodzą bez zmian.
+- Linia jest budowana w tym samym pojedynczym buforze, który konsumuje format tekstowy, więc koszt per zdarzenie jest taki sam; kanał syslog pozostaje bez zmian; dostarczany demon notifiera parsuje oba formaty.
 
 ### Kontekst CLI
 
@@ -480,15 +534,22 @@ Filtr dopasowuje linie `| BLOCK |` z IP klienta w polu `REMOTE_ADDR` (`<HOST>`).
 
 ## Notifier WeCom
 
-Zobacz `guard-notifier.py` i `notifier.env.example`. Notifier to osobny proces, który śledzi (tail) log guard i przekazuje zdarzenia do webhooków WeCom — nie łącz go ze ścieżką żądania PHP.
+Zobacz `guard-notifier.py` i `notifier.env.example`. Notifier to osobny proces, który śledzi (tail) log guard i przekazuje zdarzenia do webhooków — nie łącz go ze ścieżką żądania PHP.
+
+**Dostawcy.** Wbudowani są cztery dostawcy webhooków, wybierani wyłącznie przez to, które zmienne ustawisz: webhooki markdown WeCom (WeChat Work), webhooki incoming Slack (`{"text": …}`), webhooki Discord (`{"content": …}`) oraz generyczny webhook JSON (`{"text": …}`) dla wszystkiego, co przyjmuje body JSON (Mattermost, Rocket.Chat, własne kolektory). Zdarzenie trafia do **każdego** skonfigurowanego celu swojego kanału, a wymagany jest jeden URL BLOCK dowolnego dostawcy. Istniejące konfiguracje wyłącznie WeCom działają bez zmian. Dodanie dostawców nie dodaje żadnego narzutu do żądania PHP — notifier śledzi log asynchronicznie.
+
+Rozumiane są oba formaty logu guard: klasyczny format tekstowy i linie `guard.log_format=json`.
 
 Konfiguracja (zmienne środowiskowe, patrz `notifier.env.example`):
 
 | Zmienna | Domyślnie | Znaczenie |
 |---------|-----------|-----------|
-| `WECOM_URL_BLOCK` | — (wymagane) | Webhook dla zdarzeń BLOCK |
-| `WECOM_URL_ALLOW` | puste | Webhook dla zdarzeń ALLOW |
-| `WECOM_URL_LOG` | puste | Webhook dla zdarzeń LOG |
+| `WECOM_URL_BLOCK` | — (patrz uwaga) | Webhook WeCom dla zdarzeń BLOCK; wymagany jest co najmniej jeden `*_URL_BLOCK` dowolnego dostawcy |
+| `WECOM_URL_ALLOW` | puste | Webhook WeCom dla zdarzeń ALLOW |
+| `WECOM_URL_LOG` | puste | Webhook WeCom dla zdarzeń LOG |
+| `SLACK_URL_BLOCK/ALLOW/LOG` | puste | Cele Slack dla trzech kanałów |
+| `DISCORD_URL_BLOCK/ALLOW/LOG` | puste | Cele Discord dla trzech kanałów |
+| `WEBHOOK_URL_BLOCK/ALLOW/LOG` | puste | Cele generycznego webhooka JSON dla trzech kanałów |
 | `PHPGUARD_LOG` | `/var/log/php<wersja>-guard.log` | Log(i) guard do śledzenia: pojedyncza ścieżka, lista ścieżek po przecinku i/lub wildcards powłoki — np. `/var/log/php8.6-guard.log,/home/*/guard-cli.log`. Pokrywa uruchomienia PHP CLI jako zwykły użytkownik — jego log guard nie jest globalnym plikiem, do którego pisze pula FPM. Ścieżki literalne są śledzone nawet przed powstaniem pliku (`tail -F` czeka); wpisy z wildcardami są ponownie skanowane co 30 s, więc pliki logów stworzone po starcie są podejmowane automatycznie. Przykładowa konfiguracja z paczki jest templatowana z wersją PHP paczki |
 | `MIN_ACTION` | `BLOCK` | Minimalny poziom akcji do przekazania (`LOG` < `ALLOW` < `BLOCK`) |
 | `ALLOW_FUNC_FILTER` | puste | Lista po przecinku: tylko te funkcje generują powiadomienia ALLOW |
@@ -496,8 +557,8 @@ Konfiguracja (zmienne środowiskowe, patrz `notifier.env.example`):
 | `BLOCK_FUNC_FILTER` | puste | Te same zasady co `LOG_FUNC_FILTER`, dla powiadomień BLOCK |
 | `LOG_HIT_FILTER` | puste | Lista po przecinku typów trafień dla powiadomień LOG: `whitelist` (trafienie na liście dozwolonych), `blacklist` (dopasowana reguła z rules.conf lub polityka blokowania, jak `(block_all)`/`(no_rules)`), `none` (nic nie dopasowano). Niepoprawne wpisy są ignorowane; puste lub w całości niepoprawne = wszystkie trafienia |
 | `DEDUP_WINDOW` / `BATCH_WINDOW` / `BATCH_MAX` | `300` / `15` / `30` | Okno deduplikacji (s), okno batcha (s), maks. zdarzeń na batch |
-| `RATE_LIMIT_PER_MIN` | `18` | Maks. wiadomości na minutę; errcode WeCom `45009` dodatkowo usypia na 60 s |
-| `MAX_CONTENT` | `3800` | Maks. rozmiar wiadomości (bajty) |
+| `RATE_LIMIT_PER_MIN` | `18` | Maks. wiadomości na minutę; errcode WeCom `45009` i HTTP `429` Slack/Discord dodatkowo usypiają (limit 60 s) |
+| `MAX_CONTENT` | `3800` | Maks. rozmiar wiadomości (bajty); wiadomości Slack/Discord są dodatkowo ograniczane przez ich API (3000 / 2000 bajtów) |
 | `NOTIFIER_SOURCE_LABEL` | puste | Zahardkodowana etykieta źródła `src: …`; pusta — rozwiązywana automatycznie (hostname → FQDN → `HTTP_HOST` → `REMOTE_ADDR`) |
 | `NOTIFIER_LANG` | `en` | Język komunikatów notifiera (własne komunikaty `--check`/`--test`, komunikaty błędów) oraz statycznych etykiet w powiadomieniach WeCom: `en` (domyślny), `zh` (中文), `pl` (polski). Nadpisywany flagą `--lang`. Dane zdarzeń (nazwy funkcji, URL-e, reguły, akcje) nigdy nie są tłumaczone |
 | `NOTIFIER_EXFIL_GUARD` | `1` | Exfil guard włączony: redaguj wartości wyglądające na sekrety (`password=`, `token=`, `api_key=` itd. → `***`) i usuwaj query string URI. Wartości, które rozszerzenie już zredagowało do kształtu ERE (`password=[a-z0-9]{7}`), są przekazywane bez zmian — ponowne zamaskowanie zniszczyłoby podpowiedź do pisania reguł |
@@ -505,7 +566,7 @@ Konfiguracja (zmienne środowiskowe, patrz `notifier.env.example`):
 | `NOTIFIER_INCLUDE_BACKTRACE` | `0` | Dołącz `bt:` do powiadomień |
 | `NOTIFIER_INCLUDE_URI_QUERY` | `0` | Dołącz (zredagowany) query string URI |
 | `NOTIFIER_ARG_MAX` / `NOTIFIER_BT_MAX` | `80` / `160` | Maks. długość pól args/backtrace w powiadomieniach |
-| `NOTIFIER_ALLOWED_WEBHOOK_HOSTS` | `qyapi.weixin.qq.com` | Allowlista hostów webhooków |
+| `NOTIFIER_ALLOWED_WEBHOOK_HOSTS` | `qyapi.weixin.qq.com,hooks.slack.com,discord.com,discordapp.com` | Allowlista hostów webhooków (po ustawieniu wyczerpująca; dla generycznych webhooków JSON dodaj własne hosty) |
 
 Hardening wbudowany w notifier:
 

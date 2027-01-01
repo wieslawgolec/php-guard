@@ -216,6 +216,9 @@ guard.error_log_hook=0
 guard.log_request_vars=0
 guard.redact_putenv=1
 guard.log_channel=file
+guard.log_format=text
+guard.include_filter=
+guard.test_rule=
 ```
 
 所有设置为 `PHP_INI_SYSTEM`。目录级覆盖通过策略文件实现。
@@ -240,6 +243,9 @@ guard.log_channel=file
 - `guard.log_request_vars` → `0`（关闭；`1` 在 BLOCK 行上捕获 `$_GET`/`$_POST`/`$_COOKIE`）
 - `guard.redact_putenv` → `1`（开启；`1` 在日志中以 ERE 形态替换变量名形似机密的 `putenv()` 参数的值，`0` 原样记录值 — 匹配始终看到原始参数）
 - `guard.log_channel` → `file`（`file` / `syslog` / `both`）
+- `guard.log_format` → `text`（历史上的管道/制表符格式；`json` 每行写入一个 JSON 对象 — 见日志格式）
+- `guard.include_filter` → 空（关闭；以逗号分隔的路径前缀列表 — 加上表示"任意流包装器"的特殊 `://` 条目 — 将 `guard.include_hook` 可见性钩子收窄到仅感兴趣的 include，例如 `/tmp/,/dev/shm,php://,://`）
+- `guard.test_rule` → 空（关闭；仅限 CLI/phpdbg — 离线规则测试器，见下文）
 
 `guard.empty_rules_action` 控制 `block_pattern` 模式下无可用规则时的行为（**默认 `block`** — fail-closed）：
 
@@ -274,6 +280,35 @@ guard.log_channel=file
 | 空值 | `(redacted:empty)` |
 
 超过 4096 字节的捕获使用开区间（`{4096,}`），因为该值可能已被 `guard.max_arg_length` 截断。含空白或不可打印字节的值回退为 `[^[:space:]]{N}` / `.{N}`。当键名转为小写后包含 `password`、`passwd`、`pwd`、`pass`、`secret`、`token`、`apikey`、`api_key`、`auth`、`authorization`、`credential`、`private`、`session`、`sessid`、`csrf`、`key`、`jwt`、`preload` 之一（有意采用子串匹配 — `monkey` 也会被脱敏），或长度达到 256 个字符及以上时，该键被视为机密。启用 `guard.redact_putenv=1` 后，同一测试也应用于 `putenv("NAME=VALUE")` 参数的变量**名**：`putenv("SECRET=abc123")` 记录为 `SECRET=[A-Za-z0-9]{6}`，而规则仍看到 `SECRET=abc123`。设置 `guard.redact_putenv=0` 可原样记录 `putenv()` 的值。
+
+`guard.log_format` — 文件通道的行格式。`text`（默认）逐字节保留历史上的管道/制表符布局。`json` 每行写入一个 JSON 对象，字段相同且带类型（`pid` 和 `line` 是数字；缺失的请求字段为 `null`）— 面向偏好结构化记录而非按 `" | "` 切分的日志采集器（Filebeat/Vector/fluent-bit）和 SIEM 管道。syslog 通道不受影响。软件包附带的通知器守护进程可解析两种格式。
+
+`guard.include_filter` — `guard.include_hook` 可见性钩子的可选快速预过滤器。框架应用每个请求会包含数百个文件；设置该过滤器后，凡不以任一配置前缀开头 — 或对于特殊 `://` 条目，不含流包装器标记 — 的路径都会完全跳过指示符扫描、include 规则求值和日志写入。示例：
+
+```ini
+guard.include_hook=1
+guard.include_filter=/tmp/,/dev/shm,/proc/,php://,data://,://
+```
+
+条目是路径/包装器前缀（`/tmp/` 匹配 `/tmp/staging/x.php`；`php://` 匹配 `php://input`）；条目 `://` 匹配路径中任意位置的任何流包装器。为空（默认）时保持原有行为：检查每个被包含的路径。该过滤器只收窄*被记录*的内容 — 它从不阻断，exec 系列钩子也不受影响。
+
+`guard.test_rule` — 离线规则测试器，仅限 CLI/phpdbg。设置为 `<函数> <参数>` 时，guard 在请求启动时打印哪些已加载规则和白名单条目匹配该示例调用（原始与 shell 归一化后）以及每种运行模式会做什么，然后在该请求的剩余部分强制 `guard.mode=none`：
+
+```bash
+php -d extension=guard.so \
+     -d guard.rules_file=/etc/php-guard/8.6/rules.conf \
+     -d 'guard.test_rule=exec rm -rf ${IFS}/tmp' -r '1;'
+```
+
+`-r` 的载荷必须非空（`1;` 是空操作语句）：当 `-r` 代码编译为 NULL op-array 时，PHP 7.0–7.4 会以状态 254 退出，而空字符串在这些版本上总是产生这种情况。`guard.test_rule_file` 可选地提供文件上下文，供带 `file=` 条件的规则匹配（即调用本应发生所在的文件）。更友好的前端是 `tools/test-rule.php`（参见 README 中的 [Repository Contents](../README.md#repository-contents)）：
+
+```bash
+php tools/test-rule.php --func=exec --args="c'u'rl http://10.0.0.1/x" \
+    --rules=examples/paranoid-read-only.rules.conf \
+    --file=/var/www/html/index.php
+```
+
+值包含 `|` 或 `&` 时请加引号（`-d 'guard.test_rule="…"'`）— PHP 将未加引号的 `-d` 值解析为 INI 表达式。在 web SAPI 上该设置会被拒绝并发出启动警告、完全被忽略，因此 `php.ini` 中的杂散条目永远不会在生产池上禁用 guard。
 
 ## 目录策略
 
@@ -404,11 +439,17 @@ imap_open  \{
 - 剥离单引号和双引号（`c'a't /etc/passwd` → `cat /etc/passwd`）；
 - 解码 `\x` 十六进制、八进制和 `$'…'` ANSI-C 转义序列（`$'ca\x74'` → `cat`）；
 - 将 `${IFS}` 和裸 `$IFS` 展开为空格（`cat${IFS}/etc/passwd` → `cat /etc/passwd`）；
-- 折叠未引用的换行、回车和制表符为空格。
+- 折叠未引用的换行、回车和制表符为空格；
+- **对绝对路径词中的通配符 glob 按文件系统展开**，与执行 shell 的行为一致（`/b?n/c?t` → `/bin/cat`），因此针对真实二进制的规则能捕获混淆后的调用；多个匹配结果按词法顺序展开为以空格连接的列表（shell 会排序路径名展开；这里使用字节序，因此结果在不同文件系统和区域设置下是确定性的），glob 无匹配（或超出有界扫描）的词保持其字面形式；
+- **当命令通过 base64 解码器管道传输时解码内联 base64 token**（`echo <b64>|base64 -d|sh`）：解码后的可打印载荷会追加到归一化副本，因此规则匹配的是 shell 实际将执行的内容，而不只是密文。
+
+这两项新增只会为规则引擎*增加*匹配候选（fail-safe：只多阻断，从不少阻断），并且在现有的单次归一化通道内运行 — 对于本就付出 `fork`/`execve` 代价的进程执行调用的冷路径而言只有几微秒。
 
 原始或归一化形式任一命中规则即阻断。这关闭了这些函数经典的引号和 `${IFS}` 绕过 — 但仍是最佳努力启发式，非保证（见安全注意事项）。
 
 整个字符串化参数串（原始与归一化）均受 `guard.max_arg_length` 约束。
+
+**规则匹配引擎。** 当构建主机具有 libpcre2-8 时，规则以 PCRE2 (JIT) 编译 — 这与 PHP 7.3+ 在发行版构建中已经加载的库相同，因此 JIT 匹配器通常胜过 glibc 的 `regexec()`，且不需要额外的库页面。`--disable-guard-pcre2`（或构建主机没有头文件/库）则编译未改动的 POSIX ERE 路径；两种情况下规则语法与语义完全相同，`php -i` 显示当前启用的引擎。
 
 ## 日志格式
 
@@ -439,6 +480,19 @@ imap_open  \{
 - `action` 为 `BLOCK`、`LOG`、`ALLOW`、`NONE` 或合成的 `TRUNCATED`（达到每请求日志行数上限）之一。
 - `rule` 可为合成值：`(no_rules)`（`block_pattern` 模式下空规则集）或 `(oversize_args)`（参数捕获超过 `guard.max_arg_length` 且调用 fail-closed）。
 - 被 `guard.max_arg_length` 截断的参数捕获以字面标记 ` ...[guard:TRUNCATED]` 结尾。
+
+### JSON 日志行（guard.log_format=json）
+
+`guard.log_format=json` 将同样的信息以每行一个 JSON 对象写入，供偏好结构化记录的日志采集器和 SIEM 管道使用：
+
+```json
+{"ts":"2026-12-24T15:00:00.123Z","pid":12345,"request_id":"…","ip":"192.168.1.100","host":"example.com","uri":"/index.php","method":"GET","user_agent":"Mozilla/5.0","func":"exec","args":"ls | grep foo","file":"/var/www/app.php","line":42,"action":"BLOCK","rule":"\\b(rm|curl)\\b","backtrace":"…","request_vars":null,"referer":null}
+```
+
+- 每行携带**相同的键集**：`ts`、`pid`、`request_id`、`ip`、`host`、`uri`、`method`、`user_agent`、`func`、`args`、`file`、`line`、`action`、`rule`、`backtrace`、`request_vars`、`referer`。
+- `pid` 和 `line` 是 JSON 数字；SAPI 缺失的请求字段（CLI 运行、缺失头部）为 `null` 而非 `-`；未捕获任何内容时 `backtrace`/`request_vars` 为 `null`，`""` 对应文本格式的空 rule 字段。
+- 字段值是**原始**值并带 JSON 字符串转义（`"`、`\`、控制字符写作 `\n`/`\u00XX`）；≥ 0x80 的字节原样通过。
+- 该行在与文本格式相同的单个缓冲区中构建，因此每事件开销相同；syslog 通道不受影响；软件包附带的通知器守护进程可解析两种格式。
 
 ### CLI 上下文
 
@@ -479,15 +533,22 @@ fail2ban 本身不是软件包依赖：只有在你启用 jail 时过滤器才�
 
 ## 企业微信通知器
 
-参见 `guard-notifier.py` 和 `notifier.env.example`。通知器是独立进程，tail 守护日志并将事件转发到企业微信 webhook — 不要合并到 PHP 请求路径。
+参见 `guard-notifier.py` 和 `notifier.env.example`。通知器是独立进程，tail 守护日志并将事件转发到 webhook — 不要合并到 PHP 请求路径。
+
+**提供商。** 内置四个 webhook 提供商，仅由你设置的变量决定：企业微信（WeChat Work）markdown webhook、Slack incoming webhook（`{"text": …}`）、Discord webhook（`{"content": …}`），以及接受 JSON 主体（Mattermost、Rocket.Chat、自建收集器）的通用 JSON webhook（`{"text": …}`）。一个事件会发往其通道的**每个**已配置目的地，并且需要任意提供商的一个 BLOCK URL。现有仅企业微信的配置保持不变。增加提供商不会给 PHP 请求带来任何开销 — 通知器异步 tail 日志。
+
+两种 guard 日志格式均可识别：经典文本格式和 `guard.log_format=json` 行。
 
 配置（环境变量，见 `notifier.env.example`）：
 
 | 变量 | 默认值 | 含义 |
 |------|--------|------|
-| `WECOM_URL_BLOCK` | —（必填） | BLOCK 事件 webhook |
-| `WECOM_URL_ALLOW` | 空 | ALLOW 事件 webhook |
-| `WECOM_URL_LOG` | 空 | LOG 事件 webhook |
+| `WECOM_URL_BLOCK` | —（见注） | BLOCK 事件的企业微信 webhook；需要任意提供商的至少一个 `*_URL_BLOCK` |
+| `WECOM_URL_ALLOW` | 空 | ALLOW 事件的企业微信 webhook |
+| `WECOM_URL_LOG` | 空 | LOG 事件的企业微信 webhook |
+| `SLACK_URL_BLOCK/ALLOW/LOG` | 空 | 三个通道的 Slack 目的地 |
+| `DISCORD_URL_BLOCK/ALLOW/LOG` | 空 | 三个通道的 Discord 目的地 |
+| `WEBHOOK_URL_BLOCK/ALLOW/LOG` | 空 | 三个通道的通用 JSON webhook 目的地 |
 | `PHPGUARD_LOG` | `/var/log/php<版本>-guard.log` | 要 tail 的 guard 日志：可以是单个路径、逗号分隔的路径列表和/或 shell 通配符 — 例如 `/var/log/php8.6-guard.log,/home/*/guard-cli.log`。覆盖普通用户运行 PHP CLI 的情况 — 其 guard 日志不是 FPM 池写入的全局文件。字面路径即使文件尚不存在也会被跟随（`tail -F` 等待）；通配符条目每 30 秒重新扫描，启动后创建的日志文件会被自动接手。软件包附带的示例配置在构建时按包的 PHP 版本模板化 |
 | `MIN_ACTION` | `BLOCK` | 转发的最低动作级别（`LOG` < `ALLOW` < `BLOCK`） |
 | `ALLOW_FUNC_FILTER` | 空 | 逗号列表：仅这些函数产生 ALLOW 通知 |
@@ -495,8 +556,8 @@ fail2ban 本身不是软件包依赖：只有在你启用 jail 时过滤器才�
 | `BLOCK_FUNC_FILTER` | 空 | 与 `LOG_FUNC_FILTER` 相同的规则，作用于 BLOCK 通知 |
 | `LOG_HIT_FILTER` | 空 | LOG 通知的命中类型过滤（逗号列表）：`whitelist`（命中 whitelist.conf）、`blacklist`（命中 rules.conf 规则或阻断策略，如 `(block_all)`/`(no_rules)`）、`none`（无规则命中）。无效条目会被忽略；为空或全部无效 = 所有命中 |
 | `DEDUP_WINDOW` / `BATCH_WINDOW` / `BATCH_MAX` | `300` / `15` / `30` | 去重窗口（秒）、批量窗口（秒）、每批最大事件数 |
-| `RATE_LIMIT_PER_MIN` | `18` | 每分钟最大消息数；WeCom errcode `45009` 额外休眠 60 秒 |
-| `MAX_CONTENT` | `3800` | 消息最大大小（字节） |
+| `RATE_LIMIT_PER_MIN` | `18` | 每分钟最大消息数；WeCom errcode `45009` 和 Slack/Discord HTTP `429` 额外休眠（上限 60 秒） |
+| `MAX_CONTENT` | `3800` | 消息最大大小（字节）；Slack/Discord 消息还受其 API 进一步限制（3000 / 2000 字节） |
 | `NOTIFIER_SOURCE_LABEL` | 空 | 硬编码的 `src: …` 来源标签；为空时自动解析（主机名 → FQDN → `HTTP_HOST` → `REMOTE_ADDR`） |
 | `NOTIFIER_LANG` | `en` | 通知器自身输出（`--check`/`--test`、错误消息）及 WeCom 通知内静态标签的消息语言：`en`（默认）、`zh`（中文）、`pl`（波兰语）。可被 `--lang` 命令行参数覆盖。事件数据（函数名、URL、规则、动作）永不翻译 |
 | `NOTIFIER_EXFIL_GUARD` | `1` | 开启 exfil guard：脱敏形似机密的值（`password=`、`token=`、`api_key=` 等 → `***`）并剥离 URI 查询串。扩展已脱敏为 ERE 形态的值（`password=[a-z0-9]{7}`）按原样转发 — 再次遮盖会破坏编写规则的提示 |
@@ -504,7 +565,7 @@ fail2ban 本身不是软件包依赖：只有在你启用 jail 时过滤器才�
 | `NOTIFIER_INCLUDE_BACKTRACE` | `0` | 通知中包含 `bt:` |
 | `NOTIFIER_INCLUDE_URI_QUERY` | `0` | 包含（已脱敏的）URI 查询串 |
 | `NOTIFIER_ARG_MAX` / `NOTIFIER_BT_MAX` | `80` / `160` | 通知中 args/backtrace 字段的最大长度 |
-| `NOTIFIER_ALLOWED_WEBHOOK_HOSTS` | `qyapi.weixin.qq.com` | webhook 主机白名单 |
+| `NOTIFIER_ALLOWED_WEBHOOK_HOSTS` | `qyapi.weixin.qq.com,hooks.slack.com,discord.com,discordapp.com` | webhook 主机白名单（设置时为穷举；通用 JSON webhook 请添加你自己的主机） |
 
 通知器内置的加固：
 

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""php-guard-wecom-notifier — routing + dedup + rate-limit + drop logging + source label.
+"""php-guard webhook notifier — routing + dedup + rate-limit + drop logging + source label.
 
 Modes:
   (no arguments)  run the daemon: tail the PHPGUARD_LOG file(s) and forward
-                  events to the configured WeCom webhooks (what the systemd
+                  events to the configured webhooks (what the systemd
                   service runs)
   --check         validate the configuration and print a report — no network,
                   no message sent; exit 0 = configured, 1 = not configured
@@ -13,8 +13,29 @@ Modes:
                   this script — /etc/php-guard/<ver>/notifier.env when
                   installed by install-notifier.sh)
   --lang LANG     message language for the notifier's own output and the
-                  labels inside WeCom notices: en (default), zh, pl;
+                  labels inside notices: en (default), zh, pl;
                   NOTIFIER_LANG in the config is the default, --lang wins
+
+Webhook providers.  Each channel (BLOCK / ALLOW / LOG) can carry any
+combination of provider URLs, and an event goes to EVERY configured
+destination of its channel:
+  WECOM_URL_<CH>    WeCom (WeChat Work) markdown webhook (the original
+                    provider — existing configs keep working unchanged)
+  SLACK_URL_<CH>    Slack incoming webhook ({"text": ...})
+  DISCORD_URL_<CH>  Discord webhook ({"content": ...})
+  WEBHOOK_URL_<CH>  generic JSON webhook ({"text": ...}) for anything that
+                    accepts a JSON body (Mattermost, Rocket.Chat, self-built
+                    collectors, ...).  <CH> is BLOCK, ALLOW or LOG.
+Example:
+  WECOM_URL_BLOCK=https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...
+  SLACK_URL_BLOCK=https://hooks.slack.com/services/T000/B000/XXXX
+  DISCORD_URL_LOG=https://discord.com/api/webhooks/123/abc
+The notifier runs as a separate Python daemon and tails log files
+asynchronously — adding webhook formatters adds zero overhead to PHP-FPM
+or CLI workers.
+
+The guard log may be written in the classic text format (default) or as
+JSON lines (guard.log_format=json); the notifier parses both.
 
 When run as a script, the configuration file is loaded into the environment
 before any variable below is read; file values win over inherited variables,
@@ -44,7 +65,7 @@ guard.c's GUARD_VERSION at package build time) in every notice, in
 --check / --test output and in the daemon's startup line.
 
 The message language (the notifier's own output and the static labels
-inside WeCom notices) is selected by --lang (highest priority) or the
+inside notices) is selected by --lang (highest priority) or the
 NOTIFIER_LANG config value: "en" (default), "zh" 中文, "pl" polski.
 Event data (function names, URLs, rules, actions) is never translated.
 """
@@ -91,8 +112,9 @@ def load_env_file(path: str) -> int:
 def parse_args(argv):
     parser = argparse.ArgumentParser(
         prog="guard-notifier.py",
-        description="php-guard WeCom webhook notifier — tails the guard log "
-                    "and forwards BLOCK/ALLOW/LOG events to WeCom webhooks.")
+        description="php-guard webhook notifier — tails the guard log and "
+                    "forwards BLOCK/ALLOW/LOG events to WeCom, Slack, "
+                    "Discord and generic JSON webhooks.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--run", action="store_true",
                       help="run the notifier daemon (default)")
@@ -169,7 +191,7 @@ _STRINGS = {
         "sent_label": "sent:",
         "config_label": "config:",
         "test_ok_line": "If you can read this message, this webhook URL works.",
-        "check_title": "php-guard WeCom notifier — configuration check",
+        "check_title": "php-guard webhook notifier — configuration check",
         "cfg_line_found": "  config file  : {file} ({n} variable(s) loaded)",
         "cfg_line_missing": "  config file  : {file} — not found (using the process environment)",
         "not_set": "not set",
@@ -186,7 +208,7 @@ _STRINGS = {
         "no_loop_note": "The service stays stopped while unconfigured — the unit ({unit}) uses RestartPreventExitStatus=2, so it does not restart-loop.",
         "next_test": "test the webhooks  : {cmd}",
         "next_enable": "enable the service : {cmd}",
-        "err_not_set": "WECOM_URL_BLOCK is not set (required)",
+        "err_not_set": "no BLOCK webhook URL is set (required: WECOM_URL_BLOCK, SLACK_URL_BLOCK, DISCORD_URL_BLOCK or WEBHOOK_URL_BLOCK)",
         "err_placeholder": "{name} still contains the sample placeholder (…key=YOUR_…_KEY) — put your own webhook URL in the config",
         "err_scheme": "{name} must be an https URL without credentials",
         "err_host": "{name} host {host} is not in NOTIFIER_ALLOWED_WEBHOOK_HOSTS",
@@ -194,7 +216,7 @@ _STRINGS = {
         "test_sending": "[test] sending one test message to {n} configured webhook(s) (config: {file})",
         "test_cfg_problem": "[test] configuration problem: {e}",
         "test_fix_first": "[test] fix the configuration first — run 'python3 {path} --check'",
-        "test_all_ok": "[test] all configured webhooks answered errcode=0 — enable the service with:",
+        "test_all_ok": "[test] every configured webhook accepted the test message — enable the service with:",
         "test_failed_some": "[test] at least one webhook failed — check the URL/key and NOTIFIER_ALLOWED_WEBHOOK_HOSTS, then re-run --test",
         "test_failed": "FAILED (details above)",
         "wecom_rate": "[wecom] rate limit hit — sleeping 60s",
@@ -212,7 +234,7 @@ _STRINGS = {
         "sent_label": "发送时间:",
         "config_label": "配置文件:",
         "test_ok_line": "如果你能看到这条消息，说明此 webhook URL 工作正常。",
-        "check_title": "php-guard 企业微信通知器 — 配置检查",
+        "check_title": "php-guard webhook 通知器 — 配置检查",
         "cfg_line_found": "  配置文件    : {file}（加载了 {n} 个变量）",
         "cfg_line_missing": "  配置文件    : {file} — 未找到（使用进程环境变量）",
         "not_set": "未设置",
@@ -229,7 +251,7 @@ _STRINGS = {
         "no_loop_note": "配置完成前服务保持停止 — 单元（{unit}）设置了 RestartPreventExitStatus=2，因此不会重启循环。",
         "next_test": "测试 webhook   ：{cmd}",
         "next_enable": "启用服务     ：{cmd}",
-        "err_not_set": "WECOM_URL_BLOCK 未设置（必填）",
+        "err_not_set": "未设置任何 BLOCK webhook URL（必填：WECOM_URL_BLOCK、SLACK_URL_BLOCK、DISCORD_URL_BLOCK 或 WEBHOOK_URL_BLOCK）",
         "err_placeholder": "{name} 仍是示例占位符（…key=YOUR_…_KEY）— 请在配置中填入你自己的 webhook URL",
         "err_scheme": "{name} 必须是不带凭据的 https URL",
         "err_host": "{name} 主机 {host} 不在 NOTIFIER_ALLOWED_WEBHOOK_HOSTS 白名单内",
@@ -237,7 +259,7 @@ _STRINGS = {
         "test_sending": "[test] 正在向 {n} 个已配置的 webhook 发送一条测试消息（配置：{file}）",
         "test_cfg_problem": "[test] 配置问题：{e}",
         "test_fix_first": "[test] 请先修复配置 — 运行 'python3 {path} --check'",
-        "test_all_ok": "[test] 所有已配置的 webhook 都返回 errcode=0 — 使用以下命令启用服务：",
+        "test_all_ok": "[test] 所有已配置的 webhook 都接受了测试消息 — 使用以下命令启用服务：",
         "test_failed_some": "[test] 至少一个 webhook 失败 — 检查 URL/密钥和 NOTIFIER_ALLOWED_WEBHOOK_HOSTS，然后重新运行 --test",
         "test_failed": "失败（详情见上方）",
         "wecom_rate": "[wecom] 触发限流 — 休眠 60 秒",
@@ -255,7 +277,7 @@ _STRINGS = {
         "sent_label": "wysłano:",
         "config_label": "konfiguracja:",
         "test_ok_line": "Jeśli widzisz tę wiadomość, ten URL webhooka działa.",
-        "check_title": "php-guard WeCom notifier — sprawdzenie konfiguracji",
+        "check_title": "php-guard webhook notifier — sprawdzenie konfiguracji",
         "cfg_line_found": "  plik konfiguracji: {file} (załadowano {n} zmiennych)",
         "cfg_line_missing": "  plik konfiguracji: {file} — nie znaleziono (używam zmiennych środowiskowych procesu)",
         "not_set": "nie ustawiona",
@@ -272,7 +294,7 @@ _STRINGS = {
         "no_loop_note": "Usługa pozostaje zatrzymana do skonfigurowania — jednostka ({unit}) ustawia RestartPreventExitStatus=2, więc nie restartuje się w pętli.",
         "next_test": "test webhooków     : {cmd}",
         "next_enable": "włącz usługę       : {cmd}",
-        "err_not_set": "WECOM_URL_BLOCK nie jest ustawione (wymagane)",
+        "err_not_set": "brak URL-a webhooka BLOCK (wymagany: WECOM_URL_BLOCK, SLACK_URL_BLOCK, DISCORD_URL_BLOCK lub WEBHOOK_URL_BLOCK)",
         "err_placeholder": "{name} wciąż zawiera placeholder z przykładu (…key=YOUR_…_KEY) — wpisz własny URL webhooka w konfiguracji",
         "err_scheme": "{name} musi być URL-em https bez poświadczeń",
         "err_host": "host {host} dla {name} nie jest na liście NOTIFIER_ALLOWED_WEBHOOK_HOSTS",
@@ -280,7 +302,7 @@ _STRINGS = {
         "test_sending": "[test] wysyłam jedną wiadomość testową do {n} skonfigurowanych webhooków (konfiguracja: {file})",
         "test_cfg_problem": "[test] problem z konfiguracją: {e}",
         "test_fix_first": "[test] najpierw popraw konfigurację — uruchom 'python3 {path} --check'",
-        "test_all_ok": "[test] wszystkie skonfigurowane webhooki odpowiedziały errcode=0 — włącz usługę przez:",
+        "test_all_ok": "[test] wszystkie skonfigurowane webhooki przyjęły wiadomość testową — włącz usługę przez:",
         "test_failed_some": "[test] co najmniej jeden webhook zawiódł — sprawdź URL/klucz oraz NOTIFIER_ALLOWED_WEBHOOK_HOSTS, a następnie uruchom ponownie --test",
         "test_failed": "NIE POWIODŁO SIĘ (szczegóły powyżej)",
         "wecom_rate": "[wecom] limit zapytań osiągnięty — czekam 60 s",
@@ -299,9 +321,36 @@ def t(key: str, **kw) -> str:
 # empty the source is resolved automatically — see resolve_source() below.
 SOURCE_LABEL     = os.environ.get("NOTIFIER_SOURCE_LABEL", "").strip()
 
+# ---------------------------------------------------------------------------
+# Webhook providers.  Every provider names its URLs through
+# <PREFIX>_URL_<CHANNEL> environment variables (CHANNEL in BLOCK, ALLOW,
+# LOG).  WECOM_* keeps its historic meaning; SLACK_*, DISCORD_* and
+# WEBHOOK_* (generic JSON) are additive, so an existing WeCom-only config
+# behaves exactly as before.  The notifier is a separate daemon that
+# tails the guard log — adding formatters costs the PHP request nothing.
+# ---------------------------------------------------------------------------
+PROVIDERS = ("wecom", "slack", "discord", "webhook")
+CHANNELS  = ("BLOCK", "ALLOW", "LOG")
+
+def provider_urls() -> list:
+    """All configured destinations as (provider, channel, env_name, url)
+    tuples, in PROVIDERS order."""
+    out = []
+    for prov in PROVIDERS:
+        for ch in CHANNELS:
+            url = os.environ.get(f"{prov.upper()}_URL_{ch}", "").strip()
+            if url:
+                out.append((prov, ch, f"{prov.upper()}_URL_{ch}", url))
+    return out
+
+DESTINATIONS = provider_urls()
+
+# Kept for backwards compatibility with older tooling/tests that read the
+# module attributes directly.
 WECOM_URL_BLOCK  = os.environ.get("WECOM_URL_BLOCK", "")
 WECOM_URL_ALLOW  = os.environ.get("WECOM_URL_ALLOW", "")
 WECOM_URL_LOG    = os.environ.get("WECOM_URL_LOG", "")
+
 LOG_SPEC         = os.environ.get("PHPGUARD_LOG", "/var/log/php-guard.log")
 MIN_ACTION       = os.environ.get("MIN_ACTION", "BLOCK").upper()
 ALLOW_FUNCS      = set(f.strip() for f in
@@ -379,11 +428,20 @@ INCLUDE_URI_QUERY = os.environ.get("NOTIFIER_INCLUDE_URI_QUERY", "0") == "1"
 ARG_MAX = int(os.environ.get("NOTIFIER_ARG_MAX", "80"))
 BT_MAX = int(os.environ.get("NOTIFIER_BT_MAX", "160"))
 
+# Webhook host allow-list.  The default covers the built-in providers;
+# an operator-supplied NOTIFIER_ALLOWED_WEBHOOK_HOSTS replaces it (same
+# behaviour as before — a custom list has always been exhaustive).
+DEFAULT_ALLOWED_WEBHOOK_HOSTS = (
+    "qyapi.weixin.qq.com",   # WeCom
+    "hooks.slack.com",       # Slack incoming webhooks
+    "discord.com",           # Discord webhooks (current host)
+    "discordapp.com",        # Discord webhooks (legacy host)
+)
 ALLOWED_WEBHOOK_HOSTS = {
     h.strip().lower()
     for h in os.environ.get(
         "NOTIFIER_ALLOWED_WEBHOOK_HOSTS",
-        "qyapi.weixin.qq.com"
+        ",".join(DEFAULT_ALLOWED_WEBHOOK_HOSTS)
     ).split(",")
     if h.strip()
 }
@@ -434,15 +492,13 @@ def validate_webhook_url(name: str, url: str):
 
 def config_errors() -> list:
     """All configuration problems as human-readable messages (empty = OK).
-    Used by the daemon (fatal), --check (report) and --test (refuse to send)."""
+    Used by the daemon (fatal), --check (report) and --test (refuse to send).
+    At least one BLOCK-channel URL of any provider is required — the same
+    contract the WeCom-only notifier enforced on WECOM_URL_BLOCK."""
     errs = []
-    if not WECOM_URL_BLOCK.strip():
+    if not any(ch == "BLOCK" for _, ch, _, _ in DESTINATIONS):
         errs.append(t("err_not_set"))
-    for name, url in (("WECOM_URL_BLOCK", WECOM_URL_BLOCK),
-                      ("WECOM_URL_ALLOW", WECOM_URL_ALLOW),
-                      ("WECOM_URL_LOG", WECOM_URL_LOG)):
-        if not url:
-            continue
+    for _, _, name, url in DESTINATIONS:
         if PLACEHOLDER_MARK in url:
             errs.append(t("err_placeholder", name=name))
         verr = validate_webhook_url(name, url)
@@ -466,7 +522,7 @@ def fatal_config(errs) -> None:
 # hints printed by --check / --test; "<version>" for a non-installed copy.
 _DIR_VER = os.path.basename(SCRIPT_DIR)
 PHP_MM = _DIR_VER if re.fullmatch(r"\d+\.\d+", _DIR_VER) else "<version>"
-SERVICE_NAME = f"php{PHP_MM}-guard-notifier"
+SERVICE_NAME = f"php{PHP_MM}-guard-webhook-notifier"
 
 @dataclass
 class Event:
@@ -475,8 +531,51 @@ class Event:
     action: str; rule: str = ""; backtrace: str = ""
     referer: str = ""; request_vars: str = ""   # trailing tab fields (optional)
 
+def _or_dash(v) -> str:
+    """JSON lines carry null for absent request fields; the text format
+    uses '-'.  Normalise both to '-'."""
+    return "-" if v is None else str(v)
+
+def _or_empty(v) -> str:
+    return "" if v is None else str(v)
+
+def parse_json_line(obj: dict):
+    """Build an Event from a guard.log_format=json line (same fields as
+    the text format, typed; null for absent request fields)."""
+    try:
+        return Event(
+            ts=_or_empty(obj.get("ts")),
+            pid=_or_empty(obj.get("pid")),
+            rid=_or_empty(obj.get("request_id")),
+            ip=_or_dash(obj.get("ip")),
+            host=_or_dash(obj.get("host")),
+            uri=_or_dash(obj.get("uri")),
+            method=_or_dash(obj.get("method")),
+            ua=_or_dash(obj.get("user_agent")),
+            func=_or_empty(obj.get("func")),
+            args=_or_empty(obj.get("args")),
+            file=_or_empty(obj.get("file")),
+            line=_or_empty(obj.get("line")),
+            action=_or_empty(obj.get("action")),
+            rule=_or_empty(obj.get("rule")),
+            backtrace=_or_empty(obj.get("backtrace")),
+            referer=_or_empty(obj.get("referer")),
+            request_vars=_or_empty(obj.get("request_vars")),
+        )
+    except Exception:
+        return None
+
 def parse_line(line: str):
     line = line.rstrip("\r\n")
+    if not line:
+        return None
+    # guard.log_format=json writes one JSON object per line ("{...}").
+    if line.startswith("{"):
+        try:
+            obj = json.loads(line)
+        except Exception:
+            return None
+        return parse_json_line(obj) if isinstance(obj, dict) else None
     if not line.startswith("["):
         return None
     parts = line.split(" | ")
@@ -524,27 +623,27 @@ def hit_of(e: Event) -> str:
     return "none"
 
 def route(e: Event):
-    if e.action == "BLOCK":
-        if not WECOM_URL_BLOCK:
-            return None
-        if BLOCK_FUNCS and e.func.lower() not in BLOCK_FUNCS:
-            return None
-        return WECOM_URL_BLOCK
-    if e.action == "ALLOW":
-        if not WECOM_URL_ALLOW:
-            return None
-        if ALLOW_FUNCS and e.func not in ALLOW_FUNCS:
-            return None
-        return WECOM_URL_ALLOW
-    if e.action == "LOG":
-        if not WECOM_URL_LOG:
-            return None
-        if LOG_FUNCS and e.func.lower() not in LOG_FUNCS:
-            return None
-        if LOG_HITS and hit_of(e) not in LOG_HITS:
-            return None
-        return WECOM_URL_LOG
-    return None
+    """Destinations for one event as a list of (provider, url) tuples, or
+    None when nothing is configured for its channel.  An event goes to
+    EVERY configured destination of its channel; the per-channel function
+    and hit filters narrow the channel as a whole (never silence it)."""
+    dests = []
+    for prov, ch, _name, url in DESTINATIONS:
+        if ch != e.action:
+            continue
+        if e.action == "BLOCK":
+            if BLOCK_FUNCS and e.func.lower() not in BLOCK_FUNCS:
+                continue
+        elif e.action == "ALLOW":
+            if ALLOW_FUNCS and e.func not in ALLOW_FUNCS:
+                continue
+        elif e.action == "LOG":
+            if LOG_FUNCS and e.func.lower() not in LOG_FUNCS:
+                continue
+            if LOG_HITS and hit_of(e) not in LOG_HITS:
+                continue
+        dests.append((prov, url))
+    return dests or None
 
 def truncate(s: str, n: int) -> str:
     if len(s.encode("utf-8")) <= n:
@@ -620,7 +719,7 @@ def format_batch(events):
         # md_escape()d.  func/ip/method/file/line come from the log and
         # REMOTE_ADDR/REQUEST_METHOD/headers are client-influenced; a raw
         # backtick or bracket lets an attacker close the code span and
-        # inject markdown into the admin's WeCom client.
+        # inject markdown into the admin's chat client.
         lines.append(f"\n{icon} **{e.action}** `{md_escape(e.func)}` from `{md_escape(e.ip)}` × {cnt}")
         lines.append(f"> `{md_escape(e.method)} {md_escape(safe_uri(e.uri))}`")
 
@@ -635,34 +734,89 @@ def format_batch(events):
             bt = redact_secrets(e.backtrace) if EXFIL_GUARD else e.backtrace
             lines.append(f"> {t('bt_label')} `{md_escape(truncate(bt, BT_MAX))}`")
         lines.append(f"> {t('at_label')} `{md_escape(e.file)}:{md_escape(e.line)}` | pid={md_escape(e.pid)} rid={md_escape(e.rid)}")
-    return truncate("\n".join(lines), MAX_CONTENT)
+    return "\n".join(lines)
 
-def send_wecom(url: str, content: str) -> bool:
-    payload = json.dumps({
-        "msgtype": "markdown",
-        "markdown": {"content": content}
-    }).encode()
+# ---------------------------------------------------------------------------
+# Provider payloads.  One builder + one per-provider content limit
+# (characters/bytes the API accepts) + one success predicate per
+# provider; adding a webhook provider means adding an entry here — the
+# daemon, the routing, the filters, --check and --test are generic.
+# ---------------------------------------------------------------------------
+PROVIDER_SPECS = {
+    # name:      payload builder,                  content limit (bytes)
+    "wecom":    (lambda c: {"msgtype": "markdown",
+                            "markdown": {"content": c}}, MAX_CONTENT),
+    "slack":    (lambda c: {"text": c}, 3000),
+    "discord":  (lambda c: {"content": c}, 2000),
+    "webhook":  (lambda c: {"text": c}, MAX_CONTENT),
+}
+
+def provider_content_limit(prov: str) -> int:
+    """Per-provider message size cap (the tighter of the provider API
+    limit and the operator's MAX_CONTENT)."""
+    return min(PROVIDER_SPECS[prov][1], MAX_CONTENT)
+
+def build_payload(prov: str, content: str) -> bytes:
+    payload = PROVIDER_SPECS[prov][0](content)
+    return json.dumps(payload).encode()
+
+def send_webhook(prov: str, url: str, content: str) -> bool:
+    """Send one formatted message to one provider webhook.  WeCom reports
+    errors in a 200-response body (errcode/errmsg, 45009 = rate limit);
+    Slack/Discord/generic webhooks use HTTP status codes (429 = rate
+    limit, with a Retry-After header)."""
+    payload = build_payload(prov, content)
     req = urllib.request.Request(
         url, data=payload,
         headers={"Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=10) as r:
-            data = json.loads(r.read().decode())
-        errcode = data.get("errcode")
-        if errcode != 0:
-            print(f"[wecom] errcode={errcode} errmsg={data.get('errmsg')}",
-                  file=sys.stderr)
-            if errcode == 45009:
-                print(t("wecom_rate"), file=sys.stderr)
-                time.sleep(60)
-            return False
+            body = r.read().decode("utf-8", errors="replace")
+            r.close()
+        if prov == "wecom":
+            try:
+                data = json.loads(body)
+            except Exception:
+                data = {}
+            errcode = data.get("errcode")
+            if errcode != 0:
+                print(f"[{prov}] errcode={errcode} "
+                      f"errmsg={data.get('errmsg')}", file=sys.stderr)
+                if errcode == 45009:
+                    print(t("wecom_rate"), file=sys.stderr)
+                    time.sleep(60)
+                return False
+            return True
+        # Slack/Discord/generic: 2xx means accepted.
         return True
     except urllib.error.HTTPError as ex:
-        print(f"[wecom] HTTP {ex.code}: {ex.read()[:200]!r}", file=sys.stderr)
+        detail = ex.read()[:200]
+        print(f"[{prov}] HTTP {ex.code}: {detail!r}", file=sys.stderr)
+        if ex.code == 429:
+            # Rate limited.  Slack sends Retry-After in seconds, Discord
+            # in milliseconds; values above 1000 are treated as
+            # milliseconds.  The wait is capped at 60 s so a hostile or
+            # broken header cannot stall the daemon.
+            try:
+                val = float(re.sub(r"[^0-9.]", "",
+                                   ex.headers.get("Retry-After") or "60"))
+                if val > 1000:
+                    val /= 1000.0
+                wait = min(max(val, 1.0), 60.0)
+            except Exception:
+                wait = 60.0
+            print(f"[{prov}] rate limited — sleeping {wait:.0f}s",
+                  file=sys.stderr)
+            time.sleep(wait)
         return False
     except Exception as ex:
-        print(f"[wecom] {ex}", file=sys.stderr)
+        print(f"[{prov}] {ex}", file=sys.stderr)
         return False
+
+# Backwards-compatible alias (the WeCom send was the only sender before
+# providers existed).
+def send_wecom(url: str, content: str) -> bool:
+    return send_webhook("wecom", url, content)
 
 # ---------------------------------------------------------------------------
 # Log file expansion — PHPGUARD_LOG is a comma-separated list of paths; each
@@ -722,11 +876,22 @@ def tail_file(path: str, q: queue.Queue, stop: threading.Event,
 
 # How often the reader re-expands the PHPGUARD_LOG spec (picks up new files
 # matched by wildcard entries; also prunes files that stopped matching).
+# SIGUSR1 triggers the same re-scan immediately — logrotate can send it
+# (systemctl reload / kill -USR1) instead of waiting up to LOG_RESCAN_SECONDS
+# for a newly created file to be picked up.  Healthy tails are never
+# restarted: `tail -F` already follows rename/create rotation by name, so a
+# re-scan loses no events.
 LOG_RESCAN_SECONDS = 30.0
+
+rescan = threading.Event()   # set by SIGUSR1 / --rescan: re-expand now
+
+def request_rescan(*_):
+    rescan.set()
 
 def reader(q: queue.Queue, stop: threading.Event):
     """Supervisor: keeps one tail thread per log file in the expanded
-    PHPGUARD_LOG spec and re-expands it every LOG_RESCAN_SECONDS."""
+    PHPGUARD_LOG spec and re-expands it every LOG_RESCAN_SECONDS (or
+    immediately on SIGUSR1)."""
     active: dict = {}  # path -> (thread, remove-event, procbox)
     while not stop.is_set():
         wanted = set(expand_log_spec())
@@ -747,7 +912,9 @@ def reader(q: queue.Queue, stop: threading.Event):
             proc = procbox.get("proc")
             if proc is not None:
                 proc.terminate()   # unblock readline; the thread exits
-        stop.wait(LOG_RESCAN_SECONDS)
+        # Sleep until the periodic tick or a SIGUSR1-triggered re-scan.
+        rescan.wait(LOG_RESCAN_SECONDS)
+        rescan.clear()
 
 def dedup_key(e: Event):
     return (e.func, e.ip, md_escape(e.rule), e.action)
@@ -764,6 +931,10 @@ def main():
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT,  lambda *_: stop.set())
+    # Log-rotation signal: re-expand the PHPGUARD_LOG spec right away
+    # (picks up newly created wildcard files, prunes removed ones).
+    # Tails themselves keep running — `tail -F` follows rotation by name.
+    signal.signal(signal.SIGUSR1, request_rescan)
 
     q: queue.Queue = queue.Queue(maxsize=10000)
     threading.Thread(target=reader, args=(q, stop), daemon=True).start()
@@ -779,18 +950,19 @@ def main():
                       now - last_flush >= BATCH_WINDOW):
             items = list(batch.values())
             batch.clear()
-            by_url = {}
+            by_dest = {}
             for e, cnt in items:
-                url = route(e)
-                if url:
-                    by_url.setdefault(url, []).append((e, cnt))
+                for prov, url in (route(e) or []):
+                    by_dest.setdefault((prov, url), []).append((e, cnt))
             # Prune stale dedup entries so the map cannot grow without bound.
             now = time.time()
             stale = [k for k, ts in last_sent.items() if now - ts >= DEDUP_WINDOW]
             for k in stale:
                 del last_sent[k]
-            for url, group in by_url.items():
-                if send_wecom(url, format_batch(group)):
+            for (prov, url), group in by_dest.items():
+                content = truncate(format_batch(group),
+                                   provider_content_limit(prov))
+                if send_webhook(prov, url, content):
                     for e, _ in group:
                         last_sent[dedup_key(e)] = time.time()
                     time.sleep(min_interval)
@@ -824,17 +996,16 @@ def run_check() -> int:
         print(t("cfg_line_found", file=_ENV_FILE, n=_ENV_KEYS_LOADED))
     else:
         print(t("cfg_line_missing", file=_ENV_FILE))
-    for name, url in (("WECOM_URL_BLOCK", WECOM_URL_BLOCK),
-                      ("WECOM_URL_ALLOW", WECOM_URL_ALLOW),
-                      ("WECOM_URL_LOG", WECOM_URL_LOG)):
-        if not url:
-            req = t("required") if name == "WECOM_URL_BLOCK" else t("optional")
-            print(f"  {name}: {t('not_set')} {req}")
-        elif PLACEHOLDER_MARK in url:
+    for prov, ch, name, url in DESTINATIONS:
+        if PLACEHOLDER_MARK in url:
             print(f"  {name}: {t('placeholder_set')}")
         else:
             host = urlsplit(url).hostname or "?"
             print(f"  {name}: {t('configured_at', host=host)}")
+    if not any(ch == "BLOCK" for _, ch, _, _ in DESTINATIONS):
+        print(f"  (BLOCK channel): {t('not_set')} {t('required')} — "
+              "WECOM_URL_BLOCK / SLACK_URL_BLOCK / DISCORD_URL_BLOCK / "
+              "WEBHOOK_URL_BLOCK")
     print(f"  PHPGUARD_LOG  : {LOG_SPEC}")
     log_paths = expand_log_spec()
     if log_paths:
@@ -869,24 +1040,23 @@ def run_check() -> int:
     return 0
 
 def run_test() -> int:
-    """--test: send one test message to every configured webhook URL so the
-    operator can verify the configured URLs work before enabling the
-    service.  Exit 0 only when every configured URL answered errcode=0.
-    Refuses to send (exit 1, no traffic) while the configuration is invalid."""
+    """--test: send one test message to every configured webhook URL (all
+    providers) so the operator can verify the configured URLs work before
+    enabling the service.  Exit 0 only when every configured URL accepted
+    the message.  Refuses to send (exit 1, no traffic) while the
+    configuration is invalid."""
     errs = config_errors()
     if errs:
         for e in errs:
             print(t("test_cfg_problem", e=e), file=sys.stderr)
         print(t("test_fix_first", path=SCRIPT_PATH), file=sys.stderr)
         return 1
-    targets = [(n, u) for n, u in (("WECOM_URL_BLOCK", WECOM_URL_BLOCK),
-                                   ("WECOM_URL_ALLOW", WECOM_URL_ALLOW),
-                                   ("WECOM_URL_LOG", WECOM_URL_LOG)) if u]
+    targets = DESTINATIONS      # (provider, channel, env_name, url)
     src = md_escape(resolve_source())
     stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     print(t("test_sending", n=len(targets), file=_ENV_FILE))
     all_ok = True
-    for name, url in targets:
+    for prov, ch, name, url in targets:
         host = urlsplit(url).hostname or "?"
         content = "\n".join([
             f"**phpguard {md_escape(NOTIFIER_VERSION)}** — {t('test_notice')} — {name}",
@@ -897,8 +1067,9 @@ def run_test() -> int:
             t("test_ok_line"),
         ])
         print(f"[test] {name} → https://{host}/… : ", end="", flush=True)
-        ok = send_wecom(url, truncate(content, MAX_CONTENT))
-        print("OK (errcode=0)" if ok else t("test_failed"))
+        ok = send_webhook(prov, url,
+                          truncate(content, provider_content_limit(prov)))
+        print("OK" if ok else t("test_failed"))
         all_ok = all_ok and ok
     if all_ok:
         print(t("test_all_ok"))

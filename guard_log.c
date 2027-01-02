@@ -80,15 +80,6 @@ zend_string *guard_escape(const char *s, size_t len)
     return out.s ? out.s : ZSTR_EMPTY_ALLOC();
 }
 
-zend_string *guard_escape_server_var(const char *key)
-{
-    zend_string *v = get_server_var(key);
-    if (!v) {
-        return NULL;
-    }
-    return guard_escape(ZSTR_VAL(v), ZSTR_LEN(v));
-}
-
 /* returns non-zero when a captured argument string exceeds
  * guard.max_arg_length. */
 zend_bool guard_args_oversize(size_t len)
@@ -565,6 +556,59 @@ static void guard_append_request_vars(smart_str *out)
 }
 
 /* --------------------------------------------------------------------- */
+/* Structured JSON log lines (guard.log_format=json)                      */
+/*                                                                       */
+/* Same information as the text format, one JSON object per line, so     */
+/* log shippers (Filebeat/Vector/fluent-bit) and SIEM pipelines get      */
+/* typed fields without splitting on " | " and un-escaping.  The line    */
+/* is built with the same single smart_str buffer the text format's      */
+/* fprintf consumes — no extra pass, and the cost is only paid on the    */
+/* logged-event path.  Field values are the RAW values (the text format  */
+/* escapes "|", "<>" and controls for its own column safety; JSON has    */
+/* its own escaping below).  Bytes >= 0x80 pass through untouched: the   */
+/* subject strings are arbitrary PHP argument bytes and re-encoding      */
+/* them would be lossy.                                                  */
+/* --------------------------------------------------------------------- */
+
+static void guard_json_append_str(smart_str *out, const char *s, size_t len)
+{
+    smart_str_appendc(out, '"');
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        switch (c) {
+            case '"':  smart_str_appendl(out, "\\\"", 2); break;
+            case '\\': smart_str_appendl(out, "\\\\", 2); break;
+            case '\b': smart_str_appendl(out, "\\b", 2); break;
+            case '\f': smart_str_appendl(out, "\\f", 2); break;
+            case '\n': smart_str_appendl(out, "\\n", 2); break;
+            case '\r': smart_str_appendl(out, "\\r", 2); break;
+            case '\t': smart_str_appendl(out, "\\t", 2); break;
+            default:
+                if (c < 0x20) {
+                    char b[8];
+                    snprintf(b, sizeof(b), "\\u%04x", (unsigned)c);
+                    smart_str_appendl(out, b, 6);
+                } else {
+                    smart_str_appendc(out, (char)c);
+                }
+                break;
+        }
+    }
+    smart_str_appendc(out, '"');
+}
+
+/* A field that is absent (NULL) becomes JSON null; every line carries
+ * the same key set so downstream schemas stay stable. */
+static void guard_json_append_opt(smart_str *out, const char *s)
+{
+    if (!s) {
+        smart_str_appendl(out, "null", 4);
+    } else {
+        guard_json_append_str(out, s, strlen(s));
+    }
+}
+
+/* --------------------------------------------------------------------- */
 /* Cached log streams (guard_log_get)                                     */
 /*                                                                       */
 /* guard_open_log() + fclose() per written line costs open+fstat+write-   */
@@ -732,7 +776,7 @@ void guard_log_close_caches(void)
 /* CLI invocation context                                                */
 /* --------------------------------------------------------------------- */
 
-static zend_bool guard_is_cli_sapi(void)
+zend_bool guard_is_cli_sapi(void)
 {
     const char *name = sapi_module.name;
     return name != NULL &&
@@ -949,6 +993,51 @@ static void guard_syslog_emit(const char *func_name, const char *args_str,
            a);
 }
 
+/* guard.log_buffer — write the request-scoped LOG line buffer out in one
+ * go (one lock, one flock, one fwrite, one fflush instead of that set per
+ * event).  Called before every synchronous write (keeps the file in
+ * chronological order), when the buffer cap is reached, and in
+ * RINIT/RSHUTDOWN.  Only ever holds LOG lines, so a process that dies
+ * before the flush loses audit rows, never blocking evidence. */
+void guard_flush_log_buffer(void)
+{
+    smart_str buf = GUARD_G(log_buf);
+    memset(&GUARD_G(log_buf), 0, sizeof(smart_str));
+
+    if (!buf.s || ZSTR_LEN(buf.s) == 0) {
+        smart_str_free(&buf);
+        return;
+    }
+
+    const char *path = GUARD_G(log_file);
+    if (path && *path) {
+        GUARD_LOG_LOCK();
+        FILE *fp = guard_log_get(path, &guard_log_caches[0]);
+        if (fp) {
+            flock(fileno(fp), LOCK_EX);
+            fwrite(ZSTR_VAL(buf.s), 1, ZSTR_LEN(buf.s), fp);
+            fflush(fp);
+            flock(fileno(fp), LOCK_UN);
+        }
+        GUARD_LOG_UNLOCK();
+    }
+    /* else: the file channel has no path — drop the buffered LOG lines
+     * (audit rows only; BLOCK evidence is never buffered). */
+
+    smart_str_free(&buf);
+}
+
+/* Drop the request-scoped LOG buffer without writing it (pcntl_fork()
+ * child: the inherited copy of the parent's buffered lines would be
+ * flushed a second time at the child's shutdown). */
+void guard_log_buffer_reset(void)
+{
+    if (GUARD_G(log_buf).s) {
+        zend_string_release(GUARD_G(log_buf).s);
+    }
+    memset(&GUARD_G(log_buf), 0, sizeof(smart_str));
+}
+
 void guard_write_log(
     const char *path,
     const char *action,
@@ -992,15 +1081,38 @@ void guard_write_log(
 
     ensure_server_loaded();
 
-    zend_string *ip   = guard_escape_server_var("REMOTE_ADDR");
-    zend_string *host = guard_escape_server_var("HTTP_HOST");
-    zend_string *uri  = guard_escape_server_var("REQUEST_URI");
-    zend_string *meth = guard_escape_server_var("REQUEST_METHOD");
-    zend_string *ua   = guard_escape_server_var("HTTP_USER_AGENT");
+    /* Raw request-scoped values, shared by both log formats (and by the
+     * syslog channel).  The text format escapes them below; the JSON
+     * format escapes at build time with JSON rules. */
+    zend_string *ip_r   = get_server_var("REMOTE_ADDR");
+    zend_string *host_r = get_server_var("HTTP_HOST");
+    zend_string *uri_r  = get_server_var("REQUEST_URI");
+    zend_string *meth_r = get_server_var("REQUEST_METHOD");
+    zend_string *ua_r   = get_server_var("HTTP_USER_AGENT");
     /* Referer — frequently the entry point of the exploit chain (the
      * page that linked to the webshell).  Trailing tab field, so the
      * pipe-field count (and every existing parser) is unchanged. */
-    zend_string *ref  = guard_escape_server_var("HTTP_REFERER");
+    zend_string *ref_r  = get_server_var("HTTP_REFERER");
+
+    const zend_bool text_format =
+        GUARD_G(log_format) == GUARD_LOG_FORMAT_TEXT;
+    /* The escaped copies feed the text line and the syslog excerpt. */
+    zend_string *ip = NULL, *host = NULL, *uri = NULL, *meth = NULL,
+                *ua = NULL, *ref = NULL;
+    if (text_format || do_syslog) {
+        ip   = ip_r   ? guard_escape(ZSTR_VAL(ip_r),   ZSTR_LEN(ip_r))
+                      : NULL;
+        host = host_r ? guard_escape(ZSTR_VAL(host_r), ZSTR_LEN(host_r))
+                      : NULL;
+        uri  = uri_r  ? guard_escape(ZSTR_VAL(uri_r),  ZSTR_LEN(uri_r))
+                      : NULL;
+        meth = meth_r ? guard_escape(ZSTR_VAL(meth_r), ZSTR_LEN(meth_r))
+                      : NULL;
+        ua   = ua_r   ? guard_escape(ZSTR_VAL(ua_r),   ZSTR_LEN(ua_r))
+                      : NULL;
+        ref  = ref_r  ? guard_escape(ZSTR_VAL(ref_r),  ZSTR_LEN(ref_r))
+                      : NULL;
+    }
 
     const char *file = alt_file ? alt_file : "(unknown)";
     uint32_t line    = alt_line;
@@ -1037,14 +1149,20 @@ void guard_write_log(
         }
     }
 
-    zend_string *file_esc = guard_escape(file, strlen(file));
-    zend_string *esc      = guard_escape(args_str, strlen(args_str));
-    if (putenv_redacted) {
-        free(putenv_redacted);
-        putenv_redacted = NULL;
+    zend_string *file_esc = NULL;
+    zend_string *esc      = NULL;
+    zend_string *rule_esc = NULL;
+    if (text_format) {
+        file_esc = guard_escape(file, strlen(file));
+        esc      = guard_escape(args_str, strlen(args_str));
+        rule_esc = guard_escape(rule_str ? rule_str : "",
+                                rule_str ? strlen(rule_str) : 0);
     }
-    zend_string *rule_esc = guard_escape(rule_str ? rule_str : "",
-                                            rule_str ? strlen(rule_str) : 0);
+    /* putenv_redacted stays alive until the line has been written and the
+     * syslog excerpt emitted: args_str points at it, and the JSON "args"
+     * field and guard_syslog_emit() read args_str below.  (Releasing it
+     * here put freed heap bytes into the JSON putenv line and into the
+     * syslog excerpt of a blocked putenv.) */
 
     smart_str bt = {0};
     {
@@ -1073,7 +1191,9 @@ void guard_write_log(
             guard_append_cli_context(&bt);
         }
         smart_str_0(&bt);
-        if (bt.s) {
+        /* The text line pipe-escapes the frame list in place; the JSON
+         * line takes the raw string (it has its own escaping). */
+        if (bt.s && text_format) {
             zend_string *bt_esc = guard_escape(ZSTR_VAL(bt.s), ZSTR_LEN(bt.s));
             zend_string_release(bt.s);
             bt.s = bt_esc;
@@ -1094,6 +1214,11 @@ void guard_write_log(
              tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec,
              (long)(tsnow.tv_nsec / 1000000));
 
+    /* Lazily build the request_id on the first logged event of the
+     * request (clean requests never reach this line and never pay for
+     * the id).  May come from guard.incoming_request_id_header. */
+    guard_ensure_request_id();
+
     /* Hold a reference to request_id for the duration of fprintf so it
      * cannot be released by shutdown paths while the line is being built. */
     zend_string *reqid_z = GUARD_G(request_id);
@@ -1112,85 +1237,234 @@ void guard_write_log(
 
     /* Request-variable capture: BLOCK lines only.  Bounded by
      * guard.max_arg_length with an explicit truncation marker;
-     * secret-looking keys are redacted before escaping. */
-    zend_string *vars_field = NULL;
+     * secret-looking keys are redacted before rendering.  The raw
+     * rendered value is kept for both formats and escaped per format
+     * below (text: pipe-escaping; JSON: JSON string escaping). */
+    const char  *vars_ptr = "";
+    size_t       vars_len = 0;
+    char        *vars_capped = NULL;   /* malloc'd cap copy to free */
+    zend_string *vars_src = NULL;      /* rendered smart_str to release */
+    zend_bool    vars_captured = 0;
     if (GUARD_G(log_request_vars) && action_str &&
         strcmp(action_str, "BLOCK") == 0) {
         smart_str v = {0};
         guard_append_request_vars(&v);
         smart_str_0(&v);
         if (v.s && ZSTR_LEN(v.s) > 0) {
-            const char *raw = ZSTR_VAL(v.s);
-            size_t rawlen = ZSTR_LEN(v.s);
-            char *capped = NULL;
-            if (guard_args_oversize(rawlen)) {
-                capped = guard_cap_args(raw, rawlen, &rawlen);
-                if (capped) {
-                    raw = capped;
+            vars_src = v.s;
+            vars_ptr = ZSTR_VAL(v.s);
+            vars_len = ZSTR_LEN(v.s);
+            if (guard_args_oversize(vars_len)) {
+                vars_capped = guard_cap_args(vars_ptr, vars_len, &vars_len);
+                if (vars_capped) {
+                    vars_ptr = vars_capped;
                 }
             }
-            /* Pass the exact length: the captured smart_str (and the
-             * capped copy) may contain embedded NULs from PHP string
-             * values — strlen() would silently drop everything after
-             * the first one.  Embedded NULs are escaped as \0 by
-             * guard_escape(). */
-            vars_field = guard_escape(raw, rawlen);
-            if (capped) {
-                free(capped);
-            }
-        }
-        if (v.s) {
+            vars_captured = 1;
+        } else if (v.s) {
             zend_string_release(v.s);
         }
     }
+    /* The exact length is used below: the captured value (and the
+     * capped copy) may contain embedded NULs from PHP string values —
+     * strlen() would silently drop everything after the first one.
+     * Embedded NULs are escaped by guard_escape() / the JSON escaper. */
+    zend_string *vars_field = text_format && vars_captured
+        ? guard_escape(vars_ptr, vars_len) : NULL;
 
     if (do_file) {
-    GUARD_LOG_LOCK();
-    FILE *fp = guard_log_get(path, cache);
-    if (fp) {
-        flock(fileno(fp), LOCK_EX);
-
-        fprintf(fp,
-            "[%s] | %d | %s | %s | %s | %s | %s | %s | %s | %s | %s:%u | %s\t%s\t%s\t%s\t%s\n",
-            tb,
-            (int)pid,
-            reqid,
-            ip   ? ZSTR_VAL(ip)   : "-",
-            host ? ZSTR_VAL(host) : "-",
-            uri  ? ZSTR_VAL(uri)  : "-",
-            meth ? ZSTR_VAL(meth) : "-",
-            ua   ? ZSTR_VAL(ua)   : "-",
+        /* The complete line is built first: the buffered LOG path and the
+         * synchronous write below share exactly these bytes. */
+        smart_str linebuf = {0};
+        if (text_format) {
+        /* Byte-identical to the previous single fprintf() — the field
+         * order and separators of the text format are unchanged. */
+#define GUARD_LINE_FIELD(str, fallback) do { \
+            if (str) { \
+                smart_str_appendl(&linebuf, ZSTR_VAL(str), ZSTR_LEN(str)); \
+            } else { \
+                smart_str_appendl(&linebuf, fallback, sizeof(fallback) - 1); \
+            } \
+        } while (0)
+        smart_str_appendc(&linebuf, '[');
+        smart_str_appendl(&linebuf, tb, strlen(tb));
+        smart_str_appendl(&linebuf, "] | ", 4);
+        smart_str_append_long(&linebuf, (long)pid);
+        smart_str_appendl(&linebuf, " | ", 3);
+        smart_str_appendl(&linebuf, reqid, strlen(reqid));
+        smart_str_appendl(&linebuf, " | ", 3);
+        GUARD_LINE_FIELD(ip, "-");
+        smart_str_appendl(&linebuf, " | ", 3);
+        GUARD_LINE_FIELD(host, "-");
+        smart_str_appendl(&linebuf, " | ", 3);
+        GUARD_LINE_FIELD(uri, "-");
+        smart_str_appendl(&linebuf, " | ", 3);
+        GUARD_LINE_FIELD(meth, "-");
+        smart_str_appendl(&linebuf, " | ", 3);
+        GUARD_LINE_FIELD(ua, "-");
+        smart_str_appendl(&linebuf, " | ", 3);
+        {
+            const char *fn = (func_name && *func_name) ? func_name : "-";
+            smart_str_appendl(&linebuf, fn, strlen(fn));
+        }
+        smart_str_appendl(&linebuf, " | ", 3);
+        {
+            const char *escv = esc ? ZSTR_VAL(esc) : "";
+            smart_str_appendl(&linebuf, escv, strlen(escv));
+        }
+        smart_str_appendl(&linebuf, " | ", 3);
+        GUARD_LINE_FIELD(file_esc, "-");
+        smart_str_appendc(&linebuf, ':');
+        smart_str_append_long(&linebuf, (long)line);
+        smart_str_appendl(&linebuf, " | ", 3);
+        {
+            const char *act = (action_str && *action_str) ? action_str : "-";
+            smart_str_appendl(&linebuf, act, strlen(act));
+        }
+        smart_str_appendc(&linebuf, '\t');
+        {
+            const char *rv = rule_esc ? ZSTR_VAL(rule_esc) : "";
+            smart_str_appendl(&linebuf, rv, strlen(rv));
+        }
+        smart_str_appendc(&linebuf, '\t');
+        {
+            const char *btv = (bt.s && ZSTR_VAL(bt.s)) ? ZSTR_VAL(bt.s) : "";
+            smart_str_appendl(&linebuf, btv, strlen(btv));
+        }
+        smart_str_appendc(&linebuf, '\t');
+        GUARD_LINE_FIELD(vars_field, "");
+        smart_str_appendc(&linebuf, '\t');
+        GUARD_LINE_FIELD(ref, "");
+        smart_str_appendc(&linebuf, '\n');
+        smart_str_0(&linebuf);
+#undef GUARD_LINE_FIELD
+        } else {
+        /* guard.log_format=json: one JSON object per line.  Same
+         * fields as the text format, typed; null for absent request
+         * fields.  Built into the same single smart_str as the text
+         * line — the identical allocation profile. */
+        smart_str_appendl(&linebuf, "{\"ts\":", 6);
+        guard_json_append_str(&linebuf, tb, strlen(tb));
+        smart_str_appendl(&linebuf, ",\"pid\":", 7);
+        smart_str_append_long(&linebuf, (long)pid);
+        smart_str_appendl(&linebuf, ",\"request_id\":", 14);
+        guard_json_append_str(&linebuf, reqid, strlen(reqid));
+        smart_str_appendl(&linebuf, ",\"ip\":", 6);
+        guard_json_append_opt(&linebuf, ip_r ? ZSTR_VAL(ip_r) : NULL);
+        smart_str_appendl(&linebuf, ",\"host\":", 8);
+        guard_json_append_opt(&linebuf, host_r ? ZSTR_VAL(host_r) : NULL);
+        smart_str_appendl(&linebuf, ",\"uri\":", 7);
+        guard_json_append_opt(&linebuf, uri_r ? ZSTR_VAL(uri_r) : NULL);
+        smart_str_appendl(&linebuf, ",\"method\":", 10);
+        guard_json_append_opt(&linebuf, meth_r ? ZSTR_VAL(meth_r) : NULL);
+        smart_str_appendl(&linebuf, ",\"user_agent\":", 14);
+        guard_json_append_opt(&linebuf, ua_r ? ZSTR_VAL(ua_r) : NULL);
+        smart_str_appendl(&linebuf, ",\"func\":", 8);
+        guard_json_append_str(&linebuf,
             (func_name && *func_name) ? func_name : "-",
-            ZSTR_VAL(esc),
-            file_esc ? ZSTR_VAL(file_esc) : "-",
-            line,
+            (func_name && *func_name) ? strlen(func_name) : 1);
+        smart_str_appendl(&linebuf, ",\"args\":", 8);
+        guard_json_append_str(&linebuf, args_str, strlen(args_str));
+        smart_str_appendl(&linebuf, ",\"file\":", 8);
+        guard_json_append_str(&linebuf, file, strlen(file));
+        smart_str_appendl(&linebuf, ",\"line\":", 8);
+        smart_str_append_long(&linebuf, (long)line);
+        smart_str_appendl(&linebuf, ",\"action\":", 10);
+        guard_json_append_str(&linebuf,
             (action_str && *action_str) ? action_str : "-",
-            ZSTR_VAL(rule_esc),
-            (bt.s && ZSTR_VAL(bt.s)) ? ZSTR_VAL(bt.s) : "",
-            vars_field ? ZSTR_VAL(vars_field) : "",
-            ref ? ZSTR_VAL(ref) : ""
-        );
+            (action_str && *action_str) ? strlen(action_str) : 1);
+        smart_str_appendl(&linebuf, ",\"rule\":", 8);
+        guard_json_append_str(&linebuf, rule_str ? rule_str : "",
+                              rule_str ? strlen(rule_str) : 0);
+        smart_str_appendl(&linebuf, ",\"backtrace\":", 13);
+        if (bt.s) {
+            guard_json_append_str(&linebuf, ZSTR_VAL(bt.s), ZSTR_LEN(bt.s));
+        } else {
+            smart_str_appendl(&linebuf, "null", 4);
+        }
+        smart_str_appendl(&linebuf, ",\"request_vars\":", 16);
+        if (vars_captured) {
+            guard_json_append_str(&linebuf, vars_ptr, vars_len);
+        } else {
+            smart_str_appendl(&linebuf, "null", 4);
+        }
+        smart_str_appendl(&linebuf, ",\"referer\":", 11);
+        guard_json_append_opt(&linebuf, ref_r ? ZSTR_VAL(ref_r) : NULL);
+        smart_str_appendc(&linebuf, '}');
+        smart_str_appendc(&linebuf, '\n');
+        smart_str_0(&linebuf);
+        }
 
-        /* The stream is cached across requests: flush inside the lock so
-         * the complete line reaches the file while the flock is held
-         * (the previous open-per-line code flushed via fclose). */
-        fflush(fp);
-        flock(fileno(fp), LOCK_UN);
-    }
-    GUARD_LOG_UNLOCK();
+        zend_bool is_log_line =
+            action_str && strcmp(action_str, "LOG") == 0;
+        zend_bool buffered =
+            is_log_line && GUARD_G(log_buffer) &&
+            path == GUARD_G(log_file);
+
+        if (buffered) {
+            /* Zero-overhead path: no lock, no stream open, no flock, no
+             * fflush — the line joins the request-scoped buffer, which is
+             * written in one go at request end (RSHUTDOWN), when the
+             * buffer cap is reached, or before the next synchronous line. */
+            if (linebuf.s && ZSTR_LEN(linebuf.s) > 0) {
+                smart_str_appendl(&GUARD_G(log_buf),
+                                  ZSTR_VAL(linebuf.s), ZSTR_LEN(linebuf.s));
+            }
+            smart_str_free(&linebuf);
+            if (GUARD_G(log_buffer_size) > 0 &&
+                GUARD_G(log_buf).s &&
+                ZSTR_LEN(GUARD_G(log_buf).s) >=
+                    (size_t)GUARD_G(log_buffer_size)) {
+                guard_flush_log_buffer();   /* cap reached: write now */
+            }
+        } else {
+            /* Chronological order: buffered LOG lines are written before
+             * this synchronous line.  BLOCK / ALLOW / TRUNCATED are never
+             * buffered — forensic evidence must survive a crash or kill. */
+            guard_flush_log_buffer();
+            GUARD_LOG_LOCK();
+            FILE *fp = guard_log_get(path, cache);
+            if (fp) {
+                flock(fileno(fp), LOCK_EX);
+                if (linebuf.s && ZSTR_LEN(linebuf.s) > 0) {
+                    fwrite(ZSTR_VAL(linebuf.s), 1, ZSTR_LEN(linebuf.s), fp);
+                }
+                /* The stream is cached across requests: flush inside the
+                 * lock so the complete line reaches the file while the
+                 * flock is held (the previous open-per-line code flushed
+                 * via fclose). */
+                fflush(fp);
+                flock(fileno(fp), LOCK_UN);
+            }
+            GUARD_LOG_UNLOCK();
+            smart_str_free(&linebuf);
+        }
     }
 
     if (do_syslog) {
         guard_syslog_emit(func_name, args_str, rule_str, reqid, ip, uri);
     }
 
-    zend_string_release(esc);
-    zend_string_release(rule_esc);
+    if (putenv_redacted) {
+        free(putenv_redacted);      /* last reader of args_str is done */
+    }
+    if (esc) {
+        zend_string_release(esc);
+    }
+    if (rule_esc) {
+        zend_string_release(rule_esc);
+    }
     if (bt.s) {
         zend_string_release(bt.s);
     }
     if (vars_field) {
         zend_string_release(vars_field);
+    }
+    if (vars_capped) {
+        free(vars_capped);
+    }
+    if (vars_src) {
+        zend_string_release(vars_src);
     }
     if (reqid_z) {
         zend_string_release(reqid_z);

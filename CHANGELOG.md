@@ -5,6 +5,332 @@ All notable changes to php-guard are documented here. Format follows
 
 ## [Unreleased 0.0.5-alpha]
 
+### Added
+
+- **`tools/test-rule.php` — friendly CLI front-end for the offline rule
+  tester.**  Wraps the extension's own engine (`guard.test_rule`) in a
+  fresh CLI process: `--func`, repeatable `--args`, `--rules`,
+  `--whitelist`, `--file` (the calling file for `file=` conditions, via
+  the new `guard.test_rule_file` INI), `--extension` and `--php`.  The
+  wrapper skips the hardened ownership checks for its offline test run
+  only (`guard.policy_owner/group=*`), detects a failed extension load
+  with actionable guidance, and exits non-zero when any test run fails.
+  PHP 7.0-compatible; the underlying `-r` payload is always a no-op
+  statement (`1;`).
+
+- **`guard.test_rule_file` INI** — optional file context for the offline
+  rule tester: the value that rules with a `file=` condition are
+  matched against (the file the tested call would be made from).  The
+  tester report shows it; `tools/test-rule.php --file` maps onto it.
+
+- **Starter rule packs in `examples/`** — curated, commented rulesets to
+  deploy `block_pattern` from instead of a blank file:
+  `wordpress.rules.conf` + `wordpress.whitelist.conf` (block execution
+  from the uploads tree, network/staging tooling and webshell staples;
+  allow `wp_mail()` and core paths), `laravel-symfony.rules.conf` +
+  `laravel-symfony.whitelist.conf` (no shell from web-reached app
+  paths; `artisan` / `bin/console` allowed via `file=` conditions), and
+  `paranoid-read-only.rules.conf` (every sink blocked plus
+  defence-in-depth patterns — network tools, interpreters, `/dev/tcp`,
+  encoders, persistence).  The functional suite loads every pack on
+  every PHP version of the matrix and fails on any load-time warning
+  (bad regex, unknown field, stray token).
+
+- **PCRE2 (JIT) rule matching, auto-detected at configure time.**  When
+  `pcre2.h` and `libpcre2-8` are present (`--enable-guard-pcre2`,
+  default auto-detect), rules compile through `pcre2_compile()` +
+  `pcre2_jit_compile()` instead of POSIX `regcomp()`/`regexec()`.  PHP
+  7.3+ already links the same shared libpcre2 on distro builds, so the
+  JIT matcher usually beats glibc's `regexec()` with **zero extra
+  library pages**; `pcre2_match()` additionally enforces match limits
+  (catastrophic-backtracking protection POSIX never had).  Without the
+  header/library, or with `--disable-guard-pcre2`, the untouched POSIX
+  ERE path compiles — same grammar, same behaviour — and
+  `php -i`/`phpinfo()` now shows the active engine (plus the loaded
+  policy sizes) in a new php-guard section.  Note for the
+  `PHP_ARG_ENABLE` flag: the feature is registered as a non-extension
+  option so `--disable-guard-pcre2` works in phpize builds.
+
+- **Structured JSON log lines (`guard.log_format=json`).**  One JSON
+  object per line with the same fields the text format carries, typed:
+  `ts`, `pid`, `request_id`, `ip`, `host`, `uri`, `method`,
+  `user_agent`, `func`, `args`, `file`, `line`, `action`, `rule`,
+  `backtrace`, `request_vars`, `referer` — numbers as numbers, absent
+  request fields (CLI runs, missing headers) as `null`, every line with
+  the identical key set for stable downstream schemas.  Built for log
+  shippers (Filebeat/Vector/fluent-bit) and SIEM pipelines that prefer
+  structured records over splitting on `" | "`.  The line is assembled
+  in the same single `smart_str` buffer the text `fprintf` consumes, so
+  the per-event cost is unchanged; `text` (default) keeps the historic
+  byte layout, and the syslog channel is unaffected.  The notifier
+  daemon parses both formats.
+
+- **`guard.include_filter` — prefix/wrapper prefilter for the
+  include/require visibility hook (performance).**  Framework
+  applications include hundreds of files per request; with the filter
+  set (e.g. `guard.include_filter=/tmp/,/dev/shm,php://,://`), every
+  path that does not start with one of the configured prefixes — or,
+  for the special `://` entry, contain a stream wrapper marker — skips
+  the indicator scan, the include-rule evaluation and the log write
+  entirely: a handful of `strncmp` calls instead of the full hook
+  body.  Empty (default) keeps the previous behaviour; the filter only
+  narrows what gets *logged* and never blocks.
+
+- **Shell normalization expands wildcard globs and decodes inline
+  base64 payloads (cold path only).**  The normalizer that already
+  defeats quote/`${IFS}`/ANSI-C obfuscation for the process-execution
+  functions now, inside the same single pass: expands wildcard globs in
+  absolute path words against the filesystem the way the executing
+  shell would (`/b?n/c?t` → `/bin/cat`, multiple matches space-joined
+  in lexical order like the shell's sorted pathname expansion — byte
+  order, so the result is deterministic across filesystems and locales,
+  unlike raw readdir order —, bounded scans), and decodes base64-shaped
+  tokens when the command
+  pipes through a base64 decoder (`echo <b64>|base64 -d|sh` — the
+  printable payload is appended to the normalized copy so rules match
+  what actually runs).  Both only ever ADD match candidates
+  (fail-safe: more blocking, never less) and cost microseconds on a
+  path that is already paying `fork`/`execve`.  Inputs without globs
+  and base64 normalize byte-identically to before; covered by the new
+  `tests/test_shell_normalize.php` (also a regression guard for the
+  quote/`${IFS}`/ANSI-C behaviour).
+
+- **Offline rule tester (`guard.test_rule`, CLI/phpdbg only).**  Set to
+  `<function> <args>`, guard prints at request startup which loaded
+  rules and whitelist entries match the sample call (raw **and**
+  shell-normalized) and the verdict each operating mode would produce,
+  then forces `guard.mode=none` for the remainder of the request — a
+  dry run for staging `block_pattern` rollouts without gambling the
+  ruleset.  Refused with a startup warning on web SAPIs, so a stray
+  `php.ini` entry can never disable guard on a production pool.
+  Exercised by the functional suite (glob and whitelist verdicts).
+
+- **Notifier daemon: Slack, Discord and generic JSON webhooks alongside
+  WeCom.**  Each channel (BLOCK/ALLOW/LOG) can carry any combination of
+  `WECOM_URL_*`, `SLACK_URL_*`, `DISCORD_URL_*` and `WEBHOOK_URL_*`
+  destinations; an event goes to every configured destination of its
+  channel and one BLOCK URL of any provider is required.  Per-provider
+  payloads (WeCom markdown / Slack `text` / Discord `content` / generic
+  `{"text": …}`), per-provider content limits (Discord 2000, Slack 3000
+  bytes), HTTP `429` handling with `Retry-After` (capped at 60 s), and
+  a default webhook host allow-list covering all built-in providers.
+  Existing WeCom-only configs behave exactly as before.  The notifier
+  also parses `guard.log_format=json` lines.  Adding formatters costs
+  the PHP request nothing — the daemon tails the log asynchronously.
+
+- **`guard.incoming_request_id_header` — proxy/APM correlation.**  Set
+  to an HTTP header name (e.g. `X-Request-ID`) and the header's value
+  becomes the `request_id` of every guard log line of the request, so a
+  BLOCK event carries the exact correlation key the reverse proxy, CDN
+  or APM already recorded.  The value is used verbatim only when it is
+  printable ASCII free of log-line separators and at most 128 bytes;
+  anything else falls back to the generated id.  `PHP_INI_SYSTEM`,
+  off by default.
+
+- **Buffered LOG writes (`guard.log_buffer`, `guard.log_buffer_size`) —
+  opt-in, off by default.**  When enabled, LOG lines are appended to a
+  request-scoped buffer — no mutex, no `flock`, no `fflush` per event —
+  and written with a single `fwrite` at request end, before the next
+  synchronous (BLOCK/ALLOW) line, or when the 64 KiB cap is reached.
+  The file stays in chronological order; BLOCK evidence is never
+  buffered, so a crash or `kill` cannot lose it.  Off by default
+  because the default mode is `log`: an audit row must reach the file
+  when the event happens and survive a request that is killed without
+  a shutdown (PHP-FPM's `request_terminate_timeout` sends SIGTERM), so
+  `guard.log_buffer=0` keeps the historic per-line writes; enable it
+  for LOG floods.  The text line builder was unified with the JSON
+  builder into one `smart_str` (byte-identical output), so both formats
+  share the same write path.  Covered by `tests/test_log_buffer.php`
+  (buffered-until-request-end, flush cap, ordering before a
+  synchronous line, rotation at flush, JSON lines).
+
+- **`guard.reload_interval` — opt-in throttle of the per-request reload
+  check (default `0` = historic behaviour).**  Every `RINIT` compares
+  the `mtime` of the rules and whitelist files (two `stat()` calls) and,
+  when `guard.policy_dir` is configured, resolves the script path with
+  `realpath()` for the directory-policy lookup.  With
+  `guard.reload_interval=N` (seconds) each worker performs both at most
+  once per N seconds — the policy paths through a small per-script-path
+  cache that is dropped at most once per interval — so a request that
+  triggers no hooked function runs an `RINIT` without a single guard
+  syscall (verified with `strace` on a worker serving 20 requests: 20
+  `stat()` + 20 `realpath()` with the default, one of each with
+  `reload_interval=60`).  The trade-off is latency — a rules change is
+  active within N seconds instead of at the next request — and
+  `guard_reload()` is never delayed.  Invalid (negative, fractional or
+  non-numeric) values fall back to `0` with a startup warning.
+- **Shell normalization follows chained and in-memory decoders (cold
+  path only).**  The decoder pass of the shell normalizer (`block_pattern`
+  mode, process-execution functions) used to recognize a single shape —
+  a base64 token next to `base64 -d`.  It now starts whenever the command
+  chain contains a decoder and keeps unwrapping nested layers (up to
+  three deep): `base64 -d` (also `openssl enc -d -base64` /
+  `openssl base64 -d`, `base64 -di`), `base32 -d`, `xxd -r -p` (hex), a
+  gzip/zlib blob behind `base64 -d | gunzip` / `zcat` (inflated in
+  process when the build found zlib — `--enable-guard-zlib`,
+  auto-detected, `php -i` shows `Payload inflate`), `rev` (the reversed
+  command is offered as an extra match candidate), and the payload
+  hidden inside interpreter one-liners — `python -c`, `perl -e`,
+  `php -r`, `ruby -e`, `node -e` — whose string literals are scanned for
+  embedded base64/base64url and hex runs.  The pass never executes
+  anything, is bounded in every dimension (4 tokens and 8 embedded runs
+  per text, depth 3, 8 KiB of inflate output per blob, 32 KiB of
+  appended payload per call) and only ever adds match candidates; a
+  command without a decoder is normalized exactly as before.  Without
+  zlib, compressed blobs stay encoded (bzip2/xz/zstd/lz4 streams cannot
+  be followed on any build).  Like the PCRE2 engine, the build links the shared `libz` that every
+  Debian/Ubuntu PHP binary already depends on (`php*-cli` → `zlib1g`),
+  so the packages need no new dependency.
+- **`pcntl_fork()` child no longer duplicates buffered LOG rows.**
+  With `guard.log_buffer=1`, a child forked mid-request inherited a copy
+  of the parent's LOG buffer and flushed it again at its own shutdown,
+  so every LOG row logged before the fork appeared twice.  `pcntl_fork()`
+  is now hooked transparently (no rule evaluation, no log line): in the
+  child the inherited buffer is discarded immediately; the parent writes
+  the pre-fork rows once, and both processes log their own post-fork
+  lines.  Without `guard.log_buffer=1` the hook is a plain pass-through.
+
+- **Notifier log-rotation signal.**  The daemon installs a `SIGUSR1`
+  handler that re-expands the `PHPGUARD_LOG` spec immediately (normally
+  every 30 s for wildcard entries): newly created files are tailed at
+  once, removed ones pruned.  Healthy tails are not restarted —
+  `tail -F` already follows rename/create rotation by name, so no
+  events are lost mid-rotation.  The shipped systemd unit gains
+  `ExecReload=/bin/kill -USR1 $MAINPID`, so a logrotate `postrotate`
+  hook can simply `systemctl reload php<ver>-guard-webhook-notifier`.
+
+- **PECL / PIE packaging (`package.xml`, `composer.json`).**  The
+  extension can now be installed with `pecl install guard` / pickle, or
+  with PIE (`composer require wieslawgolec/php-guard --binary`), using
+  the same `config.m4` and the same configure flags as a source build;
+  the source package built by `tools/package.sh --source` carries both
+  manifests.
+
+- **README refactoring with sample log output.**  New table of
+  contents, a "Sample log output" section showing real text-format and
+  JSON-format BLOCK lines (including the redaction shapes and the
+  trailing tab fields), a configuration quick-reference table, the
+  offline rule tester in the rule-grammar section, PECL/PIE
+  installation instructions, and documentation for every new feature.
+  The English documentation gains the new directives, the JSON log
+  format section, the extended shell-normalization description and the
+  multi-provider notifier reference.
+
+### Changed
+
+- `guard-notifier.py`: the WeCom send path was generalized into a
+  provider table (`send_webhook`); `send_wecom()` remains as a
+  compatibility alias.  `--check`/`--test` iterate all configured
+  destinations of all providers.  Configuration error messages and the
+  `test_all_ok` notice are provider-neutral now (translated in all
+  three languages).
+
+- **The notifier systemd unit is renamed** from
+  `php<ver>-guard-notifier.service` (WeCom-only era) to
+  `php<ver>-guard-webhook-notifier.service`, with a provider-neutral
+  description (`php<ver>-guard Webhook Notifier`).  An operator
+  upgrading from <= 0.0.4-alpha keeps the old unit installed and
+  possibly enabled/running, so the rename is migrated, not just
+  shipped: both the deb `postinst` (package upgrade) and
+  `install-notifier.sh` (manual re-install) now detect the legacy
+  unit, record its enabled/running state, stop/disable and remove it,
+  install the renamed unit, and restore the same activation state —
+  the two units can never coexist or fight over the same
+  `/etc/php-guard/<ver>/` script and `notifier.env`.  Unconfigured
+  (installed-disabled) legacy units are migrated the same way.
+  `install-notifier.sh remove` also cleans up a leftover legacy unit.
+  The `--check`/`--test` service-name hints (`SERVICE_NAME`) and the
+  documentation (EN/PL/ZH, README, APT-INSTALL) use the new name.
+
+- **Lazy `request_id`.**  The id is no longer generated in `RINIT`:
+  the log writer builds it on the first logged event of the request
+  (`guard_ensure_request_id()`), so a request that never triggers a
+  hooked function pays no `getrandom()` draw, no `clock_gettime()` and
+  no formatting.  `$_SERVER` request context was already resolved
+  lazily per logged event; together, a clean HTTP request now costs
+  guard exactly nothing.
+
+- **README restructured as an onboarding guide.**  Badges, a 30-second
+  quick start (install → verify with `php -m | grep guard` → first
+  block → offline test), a "What it looks like" section with real LOG /
+  BLOCK / JSON sample lines (including the ERE-shape redaction and the
+  backtrace field), a core-modes comparison table, six themed
+  highlights linking into the documentation, the Ubuntu 20.04 caveats
+  collapsed into a `<details>` block, and pointers to the tester
+  wrapper and the `examples/` packs.  The full feature catalogue and
+  configuration reference stay in the documentation.
+
+### Fixed
+
+- **Rules were loaded twice at every process start.**  `MINIT` loaded
+  the rules and whitelist but never recorded the files' `mtime`, so the
+  first `RINIT` saw an "unknown" `mtime` and loaded both files again —
+  every rule warning (`failed to compile regex`, unknown field, …) was
+  printed twice on each CLI start, once as "PHP Startup" and once as
+  "PHP Request Startup".  Every load path now records the `mtime` of
+  both files (before reading them, so a change racing the load is seen
+  again by the next check — the fail-safe direction), and the first
+  request of a worker no longer re-reads a rules file it has just
+  parsed.
+- **`pcntl_fork()` duplicated buffered LOG rows** (see Added): the
+  child's inherited copy of the request's LOG buffer is discarded right
+  after the fork.
+- **Functional suite: the offline rule-tester checks failed on PHP
+  7.0–7.4 with exit code 254.**  Stock PHP 7 CLI exits 254 when the
+  `-r` code fails to compile (`zend_eval_string_ex()` FAILURE), and an
+  empty `-r` payload always compiles to a NULL op-array on those
+  versions (PHP 8's CLI ignores the eval result and exits 0 either
+  way).  The tester checks now use a no-op payload (`-r '1;'`), and the
+  wrapper does the same; the suite's exit-0 assertions therefore cover
+  this on every PHP version.  Verified on a real PHP 7.4.33 build:
+  `php -r ''` → 254, `php -r '1;'` → 0.
+
+- `tests/test_log_format_json.php` skips (instead of failing) when
+  ext/json is unavailable — minimal `--disable-all` PHP builds (like
+  the project's own Ubuntu 20.04 source-built rows) cannot run the
+  assertions; the extension's JSON writer itself needs nothing.
+
+### Testing
+
+- New functional tests: `tests/test_log_format_json.php` (JSON line
+  schema, typing, escaping, null fields; skips without ext/json),
+  `tests/test_include_filter.php` (prefilter passes /tmp and wrappers,
+  skips non-matching paths even when an include rule would match),
+  `tests/test_shell_normalize.php` (glob expansion, multi-match
+  expansion, no-match literal, base64 decode with and without decoder,
+  plus regression guards for quote/`${IFS}`/ANSI-C normalization —
+  extended with the decoder chains: double base64, `xxd -r -p`,
+  `rev`, `php -r` / `python -c` / `perl -e` one-liners, `base32 -d`,
+  `openssl enc -d -base64`, `base64 -d | gunzip` (inflated on zlib
+  builds, an explicit SKIP on builds without zlib) and the
+  without-decoder negatives), new `tests/test_reload_interval.php`
+  (default `0`; a rules change is not seen before
+  `guard.reload_interval` elapses and is seen after it; the default
+  sees it on the next request; `guard_reload()` is immediate despite
+  a 3600 s interval — driven through built-in-server children so
+  several requests share one process), and a `pcntl_fork()` scenario
+  in `tests/test_log_buffer.php` (pre-fork LOG rows written exactly
+  once; skips without ext/pcntl), and
+  bash-level checks in `tests/functional-suite.sh` for the rule tester
+  (glob + whitelist verdicts), the `tools/test-rule.php` wrapper
+  (rules/whitelist/file passthrough, normalization, verdict) and the
+  `examples/` packs (zero load warnings).  The suite runs them with the
+  PCRE2 build; the POSIX fallback build passes the same suite.
+- Verified on real builds of PHP 8.3 (NTS, PCRE2 and POSIX engines) and
+  PHP 7.4.33 (NTS, PCRE2), including a direct reproduction of the
+  PHP 7 `-r ''` exit-254 behaviour with and without the extension.
+- The reload throttle, the decoder chains and the fork fix were
+  verified on real builds of **PHP 7.0.33, 8.0.30 and 8.4.29** (NTS,
+  PCRE2 + zlib) — full functional suite green on each except the
+  sandbox's root-only `POL`/`OWNW` groups (and, on the 8.4 sandbox
+  runs, the known `php -S` header-timing flake of `FIELDS`, which
+  passes standalone and flakes identically on the unmodified baseline)
+  — plus a ZTS build of PHP 8.0 and a `--disable-guard-zlib` build (the
+  compressed-payload scenario takes its documented SKIP path).  The zero-syscall `RINIT`
+  claim was measured with `strace` on a built-in-server worker.
+- `tests/test_notifier_unit.py`: new `TestJsonLogFormat` and
+  `TestWebhookProviders` test classes (26 tests total, up from 14).
+
 ## [0.0.4-alpha]
 
 ### Added

@@ -97,6 +97,14 @@ GID_=$(id -g)
 OWN="-d guard.policy_owner=$UID_ -d guard.policy_group=$GID_"
 OWN_SKIP="-d guard.policy_owner=* -d guard.policy_group=*"
 
+# Fresh state.  The tests write fixed /tmp paths and several of them count
+# lines or expect "nothing on disk yet" — a log left behind by an earlier
+# run on the same machine would be appended to and turn those checks
+# into false failures (LOGHIT, ROT, RID).  CI runners start empty; a local
+# rerun does not.
+rm -f /tmp/php-guard-*.log /tmp/php-guard-*.log.rotated /tmp/php-guard-rules-*.txt \
+      /tmp/php-guard-whitelist-*.txt /tmp/php-guard-owner-rules.txt
+
 # ---------------------------------------------------------------------------
 # Smoke test: extension loads and registers its functions
 # ---------------------------------------------------------------------------
@@ -191,6 +199,20 @@ run_with_gdb "Reload behaviour" \
       -d guard.empty_rules_action=allow \
       tests/test_reload.php
 RC_RL=$?
+
+# ---- guard.reload_interval: throttled mtime check (php -S, ~8 s) ----
+# The parent runs in mode=log (it only locates guard.so and checks the
+# default); every scenario drives a built-in-server child in
+# block_pattern so several requests share one process: with an interval
+# the change is seen only after it elapses, with the default it is seen
+# by the next request, and guard_reload() is never delayed.
+run_with_gdb "Reload interval" \
+  php $EXT -d guard.mode=log \
+      -d guard.rules_file= \
+      -d 'guard.policy_dir=' \
+      -d guard.log_file=/tmp/php-guard-reload-interval.log \
+      tests/test_reload_interval.php
+RC_RLI=$?
 
 # ---- NONE mode ----
 run_with_gdb "NONE mode" \
@@ -466,6 +488,19 @@ run_with_gdb "request id" \
       tests/test_request_id.php
 RC_RID=$?
 
+# ---- guard.log_buffer: opt-in buffered LOG writes ----
+# Run WITHOUT -d guard.log_buffer: the parent verifies the default (0 =
+# synchronous writes) in its own process and runs every buffered
+# scenario in a child PHP that pauses mid-request while the parent
+# inspects the log (includes ~2 s sleep for the rotation revalidation).
+run_with_gdb "log_buffer (opt-in)" \
+  php $EXT -d guard.mode=log \
+      -d guard.rules_file= \
+      -d 'guard.policy_dir=' \
+      -d guard.log_file=/tmp/php-guard-logbuf.log \
+      tests/test_log_buffer.php
+RC_LOGBUF=$?
+
 # ---- log_channel gating (syslog emits are best-effort) ----
 run_with_gdb "syslog channel" \
   php $EXT -d guard.mode=log \
@@ -475,7 +510,162 @@ run_with_gdb "syslog channel" \
       tests/test_syslog_channel.php
 RC_SYSLOG=$?
 
-echo "=== Result: SMOKE=$RC_SMOKE LOG=$RC_LOG LOGHIT=$RC_LOGHIT BA=$RC_BA BP=$RC_BP EMPTY=$RC_EMPTY RL=$RC_RL NONE=$RC_NONE DIS=$RC_DIS POL=$RC_POL SYM=$RC_SYM ESC=$RC_ESC DEF=$RC_DEF OWNM=$RC_OWNM OWNW=$RC_OWNW ALLOW=$RC_ALLOW BYPASS=$RC_BYPASS FIELDS=$RC_FIELDS MRESET=$RC_MRESET PENV=$RC_PENV MAIL=$RC_MAIL IMAP=$RC_IMAP INC=$RC_INC ALOG=$RC_ALOG BTLOG=$RC_BTLOG RVARS=$RC_RVARS PTV=$RC_PTV PTV0=$RC_PTV0 ROT=$RC_ROT RID=$RC_RID SYSLOG=$RC_SYSLOG ==="
+# ---- guard.log_format=json: one JSON object per log line ----
+: > /tmp/php-guard-rules-json.txt
+: > /tmp/php-guard-whitelist-json.txt
+
+run_with_gdb "JSON log format" \
+  php $EXT -d guard.mode=block_pattern \
+      $OWN \
+      -d guard.log_format=json \
+      -d guard.allow_runtime_reload=1 \
+      -d guard.rules_file=/tmp/php-guard-rules-json.txt \
+      -d guard.whitelist_file=/tmp/php-guard-whitelist-json.txt \
+      -d guard.log_file=/tmp/php-guard-json.log \
+      tests/test_log_format_json.php
+RC_JSON=$?
+
+# ---- guard.include_filter: prefix/wrapper prefilter for include_hook ----
+: > /tmp/php-guard-rules-incf.txt
+: > /tmp/php-guard-whitelist-incf.txt
+
+run_with_gdb "include_filter prefilter" \
+  php $EXT -d guard.mode=log \
+      $OWN \
+      -d guard.include_hook=1 \
+      -d "guard.include_filter=/tmp/,://" \
+      -d guard.allow_runtime_reload=1 \
+      -d guard.rules_file=/tmp/php-guard-rules-incf.txt \
+      -d guard.whitelist_file=/tmp/php-guard-whitelist-incf.txt \
+      -d guard.log_file=/tmp/php-guard-incf.log \
+      tests/test_include_filter.php
+RC_INCF=$?
+
+# ---- shell normalization: glob expansion + inline base64 decode ----
+: > /tmp/php-guard-rules-norm.txt
+: > /tmp/php-guard-whitelist-norm.txt
+
+run_with_gdb "shell normalization (glob + base64)" \
+  php $EXT -d guard.mode=block_pattern \
+      $OWN \
+      -d guard.allow_runtime_reload=1 \
+      -d guard.rules_file=/tmp/php-guard-rules-norm.txt \
+      -d guard.whitelist_file=/tmp/php-guard-whitelist-norm.txt \
+      -d guard.log_file=/tmp/php-guard-norm.log \
+      tests/test_shell_normalize.php
+RC_NORM=$?
+
+# ---- offline rule tester (guard.test_rule, CLI startup) ----
+# The tester prints its report at RINIT and forces guard.mode=none; run
+# it against a small rules file and verify the report's key lines.  The
+# -d values are inner-quoted because they may contain '|' (PHP parses
+# unquoted -d values as INI expressions).  The glob probe runs over a
+# controlled directory with two known files, so the expected expansion
+# (both matches, lexically sorted, space-joined) is deterministic on
+# every filesystem — a system path like /b?n/c?t would depend on the
+# host's /bin contents and readdir order.
+#
+# The -r payload must be NON-empty ('1;' — a no-op statement): PHP 7's
+# CLI exits 254 when zend_eval_string_ex() fails, and compiling an empty
+# string returns a NULL op_array on PHP 7.0-7.4 (Zend compile_string
+# has an explicit Z_STRLEN==0 early return; PHP 8 ignores the eval
+# result in the CLI and exits 0 either way).  The exit-0 assertion below
+# therefore also regression-tests this on every PHP version.
+printf 'exec\t\\bcat\\b\n' > /tmp/php-guard-rules-tester.txt
+printf 'exec\t^cat\n' > /tmp/php-guard-whitelist-tester.txt
+TESTER_GLOB_DIR="/tmp/php-guard-tester-glob.$$"
+rm -rf "$TESTER_GLOB_DIR"
+mkdir -p "$TESTER_GLOB_DIR"
+: > "$TESTER_GLOB_DIR/cut"
+: > "$TESTER_GLOB_DIR/cat"
+
+echo "::group::Rule tester (glob)"
+php $EXT -d guard.mode=block_pattern \
+    $OWN \
+    -d guard.rules_file=/tmp/php-guard-rules-tester.txt \
+    -d guard.whitelist_file=/tmp/php-guard-whitelist-tester.txt \
+    -d "guard.test_rule=\"exec $TESTER_GLOB_DIR/c?t /etc/passwd\"" \
+    -r '1;' | tee /tmp/php-guard-tester-glob.out
+RC_TESTER1=${PIPESTATUS[0]}
+grep -q "offline rule tester" /tmp/php-guard-tester-glob.out && \
+grep -qF "normalized : $TESTER_GLOB_DIR/cat $TESTER_GLOB_DIR/cut /etc/passwd" \
+  /tmp/php-guard-tester-glob.out && \
+grep -q "BLOCK — rule" /tmp/php-guard-tester-glob.out || RC_TESTER1=1
+echo "--- rule tester (glob) exit: $RC_TESTER1 ---"
+echo "::endgroup::"
+
+echo "::group::Rule tester (whitelist)"
+php $EXT -d guard.mode=block_pattern \
+    $OWN \
+    -d guard.rules_file=/tmp/php-guard-rules-tester.txt \
+    -d guard.whitelist_file=/tmp/php-guard-whitelist-tester.txt \
+    -d 'guard.test_rule="exec cat /etc/passwd"' \
+    -r '1;' | tee /tmp/php-guard-tester-wl.out
+RC_TESTER2=${PIPESTATUS[0]}
+grep -q "whitelist       : ALLOW" /tmp/php-guard-tester-wl.out || RC_TESTER2=1
+echo "--- rule tester (whitelist) exit: $RC_TESTER2 ---"
+echo "::endgroup::"
+
+# ---- tools/test-rule.php wrapper (same engine, friendly CLI) ----
+# Exercises the wrapper's plumbing end-to-end: --rules/--whitelist/--file
+# passthrough, shell normalization in the engine, and a verdict computed
+# from the passed whitelist (c'a't normalizes to cat, which the suite's
+# whitelist ^cat then allows).  The exit-0 requirement covers the PHP 7
+# -r exit-code regression again, on every PHP version.
+echo "::group::tools/test-rule.php wrapper"
+php tools/test-rule.php \
+    --extension="$GUARD_SO" \
+    --rules=/tmp/php-guard-rules-tester.txt \
+    --whitelist=/tmp/php-guard-whitelist-tester.txt \
+    --func=exec \
+    --args="c'a't /etc/passwd" \
+    --file=/var/www/html/uploads/shell.php \
+    | tee /tmp/php-guard-wrapper.out
+RC_WRAP=${PIPESTATUS[0]}
+grep -q "offline rule tester" /tmp/php-guard-wrapper.out && \
+grep -qF "rules      : /tmp/php-guard-rules-tester.txt" \
+  /tmp/php-guard-wrapper.out && \
+grep -qF "whitelist  : /tmp/php-guard-whitelist-tester.txt" \
+  /tmp/php-guard-wrapper.out && \
+grep -qF "file       : /var/www/html/uploads/shell.php" \
+  /tmp/php-guard-wrapper.out && \
+grep -qF "normalized : cat /etc/passwd" /tmp/php-guard-wrapper.out && \
+grep -qF "whitelist       : ALLOW" /tmp/php-guard-wrapper.out || RC_WRAP=1
+echo "--- rule tester wrapper exit: $RC_WRAP ---"
+echo "::endgroup::"
+
+# ---- examples/ starter rule packs load without warnings ----
+# Every shipped pack must load through the real rule engine with zero
+# load-time warnings (bad regex, unknown field, stray token) on every
+# PHP version of the matrix.
+echo "::group::examples rule packs"
+RC_EXAMPLES=0
+for exf in examples/*.rules.conf; do
+    [ -f "$exf" ] || continue
+    exwl="${exf/rules.conf/whitelist.conf}"
+    php $EXT -d guard.mode=log \
+        -d 'guard.policy_owner=*' -d 'guard.policy_group=*' \
+        -d "guard.rules_file=$PWD/$exf" \
+        -d "guard.whitelist_file=$PWD/$exwl" \
+        -d 'guard.test_rule="exec ls"' -r '1;' > /tmp/php-guard-example.out 2>&1
+    if grep -qiE "failed to compile|unknown field|malformed|stray token|unterminated" \
+        /tmp/php-guard-example.out; then
+        echo "example pack $exf produced load warnings:"
+        grep -iE "failed to compile|unknown field|malformed|stray token|unterminated" \
+            /tmp/php-guard-example.out
+        RC_EXAMPLES=1
+    fi
+done
+echo "--- examples rule packs exit: $RC_EXAMPLES ---"
+echo "::endgroup::"
+
+rm -rf "$TESTER_GLOB_DIR"
+
+RC_TESTER=0
+[ "$RC_TESTER1" -eq 0 ] && [ "$RC_TESTER2" -eq 0 ] && [ "$RC_WRAP" -eq 0 ] && \
+[ "$RC_EXAMPLES" -eq 0 ] || RC_TESTER=1
+
+echo "=== Result: SMOKE=$RC_SMOKE LOG=$RC_LOG LOGHIT=$RC_LOGHIT BA=$RC_BA BP=$RC_BP EMPTY=$RC_EMPTY RL=$RC_RL RLI=$RC_RLI NONE=$RC_NONE DIS=$RC_DIS POL=$RC_POL SYM=$RC_SYM ESC=$RC_ESC DEF=$RC_DEF OWNM=$RC_OWNM OWNW=$RC_OWNW ALLOW=$RC_ALLOW BYPASS=$RC_BYPASS FIELDS=$RC_FIELDS MRESET=$RC_MRESET PENV=$RC_PENV MAIL=$RC_MAIL IMAP=$RC_IMAP INC=$RC_INC ALOG=$RC_ALOG BTLOG=$RC_BTLOG RVARS=$RC_RVARS PTV=$RC_PTV PTV0=$RC_PTV0 ROT=$RC_ROT RID=$RC_RID LOGBUF=$RC_LOGBUF SYSLOG=$RC_SYSLOG JSON=$RC_JSON INCF=$RC_INCF NORM=$RC_NORM TESTER=$RC_TESTER ==="
 
 [ "$RC_SMOKE"  -eq 0 ] && \
 [ $RC_LOG   -eq 0 ] && \
@@ -484,6 +674,7 @@ echo "=== Result: SMOKE=$RC_SMOKE LOG=$RC_LOG LOGHIT=$RC_LOGHIT BA=$RC_BA BP=$RC
 [ $RC_BP    -eq 0 ] && \
 [ $RC_EMPTY -eq 0 ] && \
 [ $RC_RL    -eq 0 ] && \
+[ $RC_RLI   -eq 0 ] && \
 [ $RC_NONE  -eq 0 ] && \
 [ $RC_DIS   -eq 0 ] && \
 [ $RC_POL   -eq 0 ] && \
@@ -507,4 +698,9 @@ echo "=== Result: SMOKE=$RC_SMOKE LOG=$RC_LOG LOGHIT=$RC_LOGHIT BA=$RC_BA BP=$RC
 [ $RC_PTV0   -eq 0 ] && \
 [ $RC_ROT    -eq 0 ] && \
 [ $RC_RID    -eq 0 ] && \
-[ $RC_SYSLOG -eq 0 ]
+[ $RC_LOGBUF -eq 0 ] && \
+[ $RC_SYSLOG -eq 0 ] && \
+[ $RC_JSON   -eq 0 ] && \
+[ $RC_INCF   -eq 0 ] && \
+[ $RC_NORM   -eq 0 ] && \
+[ $RC_TESTER -eq 0 ]

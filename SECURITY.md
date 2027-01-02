@@ -23,8 +23,13 @@ in the [Security Model section of the README](README.md#security-model).
 - For the process-execution functions, rules are additionally evaluated
   against a shell-normalized copy of the arguments (quotes stripped,
   `\x`/octal and `$'…'` ANSI-C escapes decoded, `${IFS}`/`$IFS`
-  expanded) so simple obfuscation (`c'a't`, `cat${IFS}`) still hits
-  plain rules.
+  expanded, path globs expanded against the filesystem) so simple
+  obfuscation (`c'a't`, `cat${IFS}`, `/b?n/c?t`) still hits plain
+  rules.  When the command chain contains a decoder, encoded payloads are
+  decoded as well — `base64`/`base32`/hex pipes (nested layers included),
+  gzip/zlib blobs (`base64 -d | gunzip`, on builds with zlib), `rev`, and
+  the string literals inside `python -c` / `perl -e` / `php -r`
+  one-liners — so the decoded text, not only the ciphertext, is matched.
 
 ## What php-guard does NOT do
 
@@ -34,7 +39,7 @@ in the [Security Model section of the README](README.md#security-model).
   (this is documented by `tests/test_block_pattern_bypass.php`).
 - **Regex matching is on the stringified arguments, not the executed
   command.**  Shell obfuscation is normalised only to the extent
-  implemented in `guard_append_shell_normalized()` (guard_log.c); it is
+  implemented in `guard_append_shell_normalized()` (guard.c); it is
   not a shell parser.  `block_all` does not depend on it.
 - **`include`/`require` and `error_log()` hooks are visibility-only.**
   They never block, in any mode.

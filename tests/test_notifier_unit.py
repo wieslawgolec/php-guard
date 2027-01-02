@@ -158,5 +158,140 @@ class TestBackwardsCompatibility(unittest.TestCase):
         return mod.hit_of(e)
 
 
+class TestJsonLogFormat(unittest.TestCase):
+    """guard.log_format=json lines parse into the same Event as text
+    lines; null request fields become '-'."""
+
+    def setUp(self):
+        self.mod = load_notifier(
+            WECOM_URL_BLOCK=_WEBHOOK, WECOM_URL_LOG=_WEBHOOK,
+            MIN_ACTION="LOG")
+
+    def test_json_line_parses(self):
+        line = ('{"ts":"2026-12-30T10:00:00.123Z","pid":42,'
+                '"request_id":"rid-1","ip":"1.2.3.4","host":"example.com",'
+                '"uri":"/index.php","method":"GET","user_agent":"agent",'
+                '"func":"exec","args":"ls -la","file":"/app/a.php","line":7,'
+                '"action":"BLOCK","rule":"\\\\b(rm|curl)\\\\b",'
+                '"backtrace":"f@/app/a.php:7","request_vars":null,'
+                '"referer":null}\n')
+        e = self.mod.parse_line(line)
+        self.assertIsNotNone(e)
+        self.assertEqual(e.action, "BLOCK")
+        self.assertEqual(e.func, "exec")
+        self.assertEqual(e.args, "ls -la")
+        self.assertEqual(e.rule, "\\b(rm|curl)\\b")
+        self.assertEqual(e.ts, "2026-12-30T10:00:00.123Z")
+        self.assertEqual(e.pid, "42")
+        self.assertEqual(e.line, "7")
+        self.assertEqual(e.referer, "")
+        self.assertEqual(e.request_vars, "")
+
+    def test_json_null_request_fields_become_dash(self):
+        line = ('{"ts":"t","pid":1,"request_id":"r","ip":null,"host":null,'
+                '"uri":null,"method":null,"user_agent":null,"func":"eval",'
+                '"args":"x","file":"Command line code","line":1,'
+                '"action":"LOG","rule":"","backtrace":null,'
+                '"request_vars":null,"referer":null}\n')
+        e = self.mod.parse_line(line)
+        self.assertIsNotNone(e)
+        self.assertEqual(e.ip, "-")
+        self.assertEqual(e.host, "-")
+        self.assertEqual(e.uri, "-")
+        self.assertEqual(e.method, "-")
+        self.assertEqual(e.ua, "-")
+        self.assertEqual(e.backtrace, "")
+
+    def test_json_hit_classification_matches_text(self):
+        line = ('{"ts":"t","pid":1,"request_id":"r","ip":null,"host":null,'
+                '"uri":null,"method":null,"user_agent":null,"func":"exec",'
+                '"args":"x","file":"f","line":1,"action":"LOG",'
+                '"rule":"(whitelist)","backtrace":null,'
+                '"request_vars":null,"referer":null}\n')
+        e = self.mod.parse_line(line)
+        self.assertEqual(self.mod.hit_of(e), "whitelist")
+
+    def test_broken_json_returns_none(self):
+        self.assertIsNone(self.mod.parse_line('{"ts": broken\n'))
+
+
+class TestWebhookProviders(unittest.TestCase):
+    """Slack/Discord/generic destinations route alongside WeCom, and the
+    per-provider payload formats match each API."""
+
+    def setUp(self):
+        self.mod = load_notifier(
+            WECOM_URL_BLOCK="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc",
+            SLACK_URL_BLOCK="https://hooks.slack.com/services/T/B/x",
+            DISCORD_URL_LOG="https://discord.com/api/webhooks/1/abc",
+            WEBHOOK_URL_LOG="https://example.org/hook",
+            MIN_ACTION="LOG",
+        )
+
+    def test_all_providers_detected(self):
+        # DESTINATIONS is the import-time snapshot of the configured URLs.
+        dests = {(p, c) for p, c, _, _ in self.mod.DESTINATIONS}
+        self.assertIn(("wecom", "BLOCK"), dests)
+        self.assertIn(("slack", "BLOCK"), dests)
+        self.assertIn(("discord", "LOG"), dests)
+        self.assertIn(("webhook", "LOG"), dests)
+
+    def test_route_returns_every_destination_of_the_channel(self):
+        e = make_event(self.mod, action="BLOCK")
+        dests = self.mod.route(e)
+        self.assertIsNotNone(dests)
+        provs = {p for p, _ in dests}
+        self.assertEqual(provs, {"wecom", "slack"})
+
+    def test_route_none_when_channel_unconfigured(self):
+        # No ALLOW URLs in setUp: ALLOW events route to nothing.
+        self.assertIsNone(self.mod.route(make_event(self.mod, action="ALLOW")))
+
+    def test_wecom_only_config_still_routes(self):
+        mod = load_notifier(WECOM_URL_BLOCK=_WEBHOOK, MIN_ACTION="BLOCK")
+        dests = mod.route(make_event(mod, action="BLOCK"))
+        self.assertEqual(dests, [("wecom", _WEBHOOK)])
+
+    def test_payload_formats(self):
+        import json as _json
+        self.assertEqual(
+            _json.loads(self.mod.build_payload("wecom", "hi").decode()),
+            {"msgtype": "markdown", "markdown": {"content": "hi"}})
+        self.assertEqual(
+            _json.loads(self.mod.build_payload("slack", "hi").decode()),
+            {"text": "hi"})
+        self.assertEqual(
+            _json.loads(self.mod.build_payload("discord", "hi").decode()),
+            {"content": "hi"})
+        self.assertEqual(
+            _json.loads(self.mod.build_payload("webhook", "hi").decode()),
+            {"text": "hi"})
+
+    def test_provider_content_limits(self):
+        # Discord caps at 2000, Slack at 3000; MAX_CONTENT (default 3800)
+        # is the ceiling for WeCom/generic.
+        self.assertEqual(self.mod.provider_content_limit("discord"), 2000)
+        self.assertEqual(self.mod.provider_content_limit("slack"), 3000)
+        self.assertEqual(self.mod.provider_content_limit("wecom"),
+                         self.mod.MAX_CONTENT)
+        self.assertEqual(self.mod.provider_content_limit("webhook"),
+                         self.mod.MAX_CONTENT)
+
+    def test_block_required_any_provider(self):
+        # Only a LOG URL configured: BLOCK channel empty -> config error.
+        mod = load_notifier(SLACK_URL_LOG="https://hooks.slack.com/services/T/B/x")
+        errs = mod.config_errors()
+        self.assertTrue(any("BLOCK" in e for e in errs))
+
+        # A Slack BLOCK URL alone satisfies the requirement.
+        mod2 = load_notifier(SLACK_URL_BLOCK="https://hooks.slack.com/services/T/B/x")
+        self.assertEqual(mod2.config_errors(), [])
+
+    def test_default_allowed_hosts_cover_all_providers(self):
+        for host in ("qyapi.weixin.qq.com", "hooks.slack.com",
+                     "discord.com", "discordapp.com"):
+            self.assertIn(host, self.mod.ALLOWED_WEBHOOK_HOSTS, host)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -35,6 +35,7 @@
 #include <sys/un.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <time.h>
 #include <regex.h>
@@ -71,6 +72,34 @@
 #define GUARD_LOG_CHANNEL_FILE   0   /* guard.log_file only (default)   */
 #define GUARD_LOG_CHANNEL_SYSLOG 1   /* syslog BLOCK events only        */
 #define GUARD_LOG_CHANNEL_BOTH    2   /* file + syslog BLOCK events      */
+
+#define GUARD_LOG_FORMAT_TEXT 0   /* guard.log_format=text (default): the
+                                   * historic pipe/tab line format     */
+#define GUARD_LOG_FORMAT_JSON 1   /* guard.log_format=json: one JSON
+                                   * object per line (SIEM ingestion)  */
+
+/* PCRE2 rule engine.  When libpcre2-8 was found at configure time
+ * (HAVE_GUARD_PCRE2, --enable-guard-pcre2, default auto-detect) rules
+ * compile through pcre2_compile() + pcre2_jit_compile() instead of POSIX
+ * regcomp()/regexec().  PHP 7.3+ already loads libpcre2-8 into the
+ * process, so a distro PHP build reuses the resident copy: no extra
+ * library pages, and the JIT matcher is considerably faster than
+ * glibc's regexec().  Without the header/library, or with
+ * --disable-guard-pcre2, the code compiles the untouched POSIX path —
+ * same grammar, same behaviour.  All guard_rule_matches() callers hold
+ * GUARD_LOCK() and the engine is single-threaded on NTS builds, so the
+ * per-rule pcre2_match_data can be shared. */
+/* Rule engine / policy files: PCRE2 when built with libpcre2-8, and zlib
+ * for inflating gzip/zlib payloads during shell normalization
+ * (--enable-guard-zlib, default auto-detect).  Without zlib the decode
+ * pass simply has no inflate step; everything else is identical. */
+#ifdef HAVE_GUARD_PCRE2
+# define PCRE2_CODE_UNIT_WIDTH 8
+# include <pcre2.h>
+#endif
+#ifdef HAVE_GUARD_ZLIB
+# include <zlib.h>
+#endif
 
 #ifndef O_CLOEXEC
 #define O_CLOEXEC 0
@@ -148,6 +177,12 @@ typedef struct {
     char *function_name;
     char *pattern;
     regex_t regex;
+#ifdef HAVE_GUARD_PCRE2
+    pcre2_code       *pcre2_code;   /* compiled pattern (JIT when the host
+                                     * supports it); NULL on POSIX builds */
+    pcre2_match_data *pcre2_match;  /* 1-ovector match data, shared under
+                                     * GUARD_LOCK (see the comment above) */
+#endif
     int    regex_ok;
     int    is_wildcard;
     int    action_log;      /* matched rule records its rule text in the
@@ -211,9 +246,29 @@ ZEND_BEGIN_MODULE_GLOBALS(guard)
     zend_bool    log_request_vars; /* GET/POST/COOKIE on BLOCK lines        */
     zend_bool    redact_putenv;    /* redact secret putenv() values         */
     zend_long    log_channel;      /* file / syslog / both                  */
+    zend_long    log_format;       /* GUARD_LOG_FORMAT_TEXT / _JSON         */
+    char        *include_filter;   /* raw guard.include_filter spec (parsed
+                                     * into the process-wide table in
+                                     * guard.c at MINIT)                    */
+    char        *test_rule;        /* guard.test_rule: run the offline rule
+                                     * tester at CLI startup and stop       */
+    char        *test_rule_file;   /* guard.test_rule_file: file context for
+                                     * the tester (file= rule conditions)   */
+    char        *incoming_request_id_header;
+                                   /* guard.incoming_request_id_header: HTTP
+                                     * header that carries a proxy/APM request
+                                     * id ("X-Request-ID"); "" = generate    */
+    zend_bool    log_buffer;       /* buffer LOG lines, flush at request end */
+    zend_long    log_buffer_size;  /* flush cap for the LOG buffer (bytes)  */
+    smart_str    log_buf;          /* request-scoped LOG line buffer (owned;
+                                     * flushed by guard_flush_log_buffer()) */
     zend_long    log_lines_this_request;
     zend_bool    log_limit_reached;
     zend_string *request_id;
+    zend_long    reload_interval;  /* guard.reload_interval (seconds): the
+                                     * rules/whitelist mtime check and the
+                                     * policy realpath run at most this often
+                                     * per worker; 0 = every request        */
 
     /* Per-request HTTP header cache for field conditions (built lazily
      * on the first header/user_agent condition evaluation, freed in
@@ -235,6 +290,20 @@ ZEND_EXTERN_MODULE_GLOBALS(guard)
  * INI handler in guard.c and by the directory-policy parser in
  * guard_policy.c so both accept the same vocabulary. */
 zend_long guard_mode_from_string(const char *v);
+
+/* Lazily build GUARD_G(request_id) on the first logged event (declared in
+ * guard.c).  Clean requests that never trigger a hooked function never pay
+ * for the id: no getrandom() call, no clock_gettime(), no formatting.
+ * When guard.incoming_request_id_header is configured and the header is
+ * present and safe, its value becomes the request_id verbatim. */
+void guard_ensure_request_id(void);
+
+/* Write out the request-scoped LOG line buffer (declared in guard_log.c).
+ * Called by the log writer before every synchronous (non-buffered) line so
+ * the file keeps chronological order, when the buffer cap is reached, and
+ * once in RINIT/RSHUTDOWN.  BLOCK / ALLOW / TRUNCATED lines are never
+ * buffered. */
+void guard_flush_log_buffer(void);
 
 #include "guard_log.h"
 #include "guard_policy.h"

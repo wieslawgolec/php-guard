@@ -188,7 +188,7 @@ awk -v php_ver="$PHP_VER" '{
 awk -v php_ver="$PHP_VER" '{
   gsub(/@PHP_VER@/, php_ver)
   print
-}' packaging/notifier.service.in > "$NOTIFIER_SHARE/php${PHP_VER}-guard-notifier.service"
+}' packaging/notifier.service.in > "$NOTIFIER_SHARE/php${PHP_VER}-guard-webhook-notifier.service"
 
 awk -v php_ver="$PHP_VER" '{
   gsub(/@PHP_VER@/, php_ver)
@@ -212,26 +212,56 @@ if [ "\$1" = "configure" ]; then
         phpenmod -v ${PHP_VER} -s "\$sapi" ${EXT_NAME}
     done
 
-    # ---- optional WeCom notifier --------------------------------------
+    # ---- optional webhook notifier (WeCom/Slack/Discord/generic JSON) --
     # Not installed by default.  When the operator installed it earlier
     # (install-notifier.sh), keep the script and the unit in sync with this
     # package version; the operator's notifier.env is never touched.  A
     # fresh install only gets a hint pointing at the installer.
+    #
+    # 0.0.5-alpha renamed the unit (the notifier is multi-provider now, so
+    # the unit no longer carries the WeCom name).  A system upgraded from
+    # <= 0.0.4-alpha still has the legacy php${PHP_VER}-guard-notifier.service
+    # installed and possibly enabled/running: migrate its activation state
+    # to the new unit and remove the legacy file, so the two never fight
+    # over the same script and notifier.env.
     if [ -f "/etc/php-guard/${PHP_VER}/guard-notifier.py" ] && [ -f "/usr/share/php-guard/${PHP_VER}/guard-notifier.py" ]; then
         install -m 0755 "/usr/share/php-guard/${PHP_VER}/guard-notifier.py" "/etc/php-guard/${PHP_VER}/guard-notifier.py"
-        if [ -f "/usr/share/php-guard/${PHP_VER}/php${PHP_VER}-guard-notifier.service" ]; then
-            install -m 0644 "/usr/share/php-guard/${PHP_VER}/php${PHP_VER}-guard-notifier.service" "/etc/systemd/system/php${PHP_VER}-guard-notifier.service"
-        fi
-        if [ -d /run/systemd/system ]; then
-            systemctl daemon-reload >/dev/null 2>&1 || true
-            # pick up the refreshed script only if the service is running
-            systemctl try-restart php${PHP_VER}-guard-notifier.service >/dev/null 2>&1 || true
+        if [ -f "/usr/share/php-guard/${PHP_VER}/php${PHP_VER}-guard-webhook-notifier.service" ]; then
+            OLD_UNIT="php${PHP_VER}-guard-notifier.service"
+            NEW_UNIT="php${PHP_VER}-guard-webhook-notifier.service"
+            LEGACY_ENABLED=0
+            LEGACY_RUNNING=0
+            if [ -d /run/systemd/system ]; then
+                if systemctl is-enabled "\$OLD_UNIT" >/dev/null 2>&1; then LEGACY_ENABLED=1; fi
+                if systemctl is-active --quiet "\$OLD_UNIT" >/dev/null 2>&1; then LEGACY_RUNNING=1; fi
+            fi
+            if [ -f "/etc/systemd/system/\$OLD_UNIT" ] || [ "\$LEGACY_ENABLED" = "1" ]; then
+                if [ -d /run/systemd/system ]; then
+                    systemctl disable --now "\$OLD_UNIT" >/dev/null 2>&1 || true
+                fi
+                rm -f "/etc/systemd/system/\$OLD_UNIT" "/etc/systemd/system/multi-user.target.wants/\$OLD_UNIT"
+            fi
+            install -m 0644 "/usr/share/php-guard/${PHP_VER}/\$NEW_UNIT" "/etc/systemd/system/\$NEW_UNIT"
+            if [ -d /run/systemd/system ]; then
+                systemctl daemon-reload >/dev/null 2>&1 || true
+                if [ "\$LEGACY_ENABLED" = "1" ]; then
+                    systemctl enable "\$NEW_UNIT" >/dev/null 2>&1 || true
+                fi
+                if [ "\$LEGACY_RUNNING" = "1" ]; then
+                    systemctl restart "\$NEW_UNIT" >/dev/null 2>&1 || true
+                else
+                    # plain refresh of an already-installed notifier: pick up
+                    # the refreshed script only if the service is running
+                    systemctl try-restart "\$NEW_UNIT" >/dev/null 2>&1 || true
+                fi
+            fi
         fi
     else
         cat <<HINT
-php-guard: the optional WeCom (WeChat Work) notifier is not installed.
+php-guard: the optional webhook notifier (WeCom / Slack / Discord / generic
+JSON webhooks) is not installed.
 To install it (notifier script + sample /etc/php-guard/${PHP_VER}/notifier.env
-+ a DISABLED systemd service php${PHP_VER}-guard-notifier.service), run:
++ a DISABLED systemd service php${PHP_VER}-guard-webhook-notifier.service), run:
 
     sudo /usr/share/php-guard/${PHP_VER}/install-notifier.sh
 
@@ -316,6 +346,9 @@ if [[ "$SOURCE_MODE" -eq 1 ]]; then
   cp guard.c guard_log.c guard_policy.c guard_rules.c \
      guard_internal.h guard_log.h guard_policy.h guard_rules.h \
      config.m4 guard-notifier.py notifier.env.example "$SRC_STAGE/"
+  # PECL / PIE manifests, so the source tree can also be installed with
+  # `pecl install` / pickle / PIE.
+  cp package.xml composer.json "$SRC_STAGE/"
   cp -r packaging "$SRC_STAGE/"
   # Keep the packaging script itself so the source is self-contained
   mkdir -p "$SRC_STAGE/tools"

@@ -605,15 +605,112 @@ void guard_load_dir_policies(const char *dir)
           sizeof(*guard_dir_policies), guard_cmp_policy);
 }
 
+/* guard.reload_interval > 0: cache of realpath() results for the script
+ * path, so the per-request policy lookup needs no syscall once a path has
+ * been seen.  Keyed by the exact script path; the whole cache is dropped
+ * and re-resolved at most once per interval, which bounds the staleness
+ * of a change in the path's symlink topology to guard.reload_interval
+ * seconds.  With guard.reload_interval = 0 (the default) the cache is
+ * bypassed and realpath() runs on every request, as it always did.
+ * Guarded by GUARD_LOCK() (ZTS: RINIT of several threads may compete). */
+#define GUARD_POLICY_CACHE_SIZE 8
+
+typedef struct {
+    char  *script;     /* SG(request_info).path_translated as seen */
+    size_t script_len;
+    char  *resolved;   /* realpath() result, owned by the cache */
+} guard_policy_cache_entry;
+
+static guard_policy_cache_entry
+    guard_policy_cache[GUARD_POLICY_CACHE_SIZE];
+static int          guard_policy_cache_next = 0;
+static atomic_llong guard_policy_cache_time = 0;
+
+static zend_long guard_policy_mono_seconds(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (zend_long)ts.tv_sec;
+}
+
+static void guard_policy_cache_flush(void)
+{
+    for (int i = 0; i < GUARD_POLICY_CACHE_SIZE; i++) {
+        free(guard_policy_cache[i].script);
+        free(guard_policy_cache[i].resolved);
+        memset(&guard_policy_cache[i], 0, sizeof(guard_policy_cache[i]));
+    }
+    guard_policy_cache_next = 0;
+}
+
+/* Canonical form of the script path for the prefix match: the cached
+ * realpath() when the interval is set (pointer owned by the cache), or a
+ * fresh realpath() the caller must free (NULL when it cannot be resolved). */
+static char *guard_policy_resolve(const char *script, int *owned)
+{
+    size_t len = strlen(script);
+    zend_long interval = GUARD_G(reload_interval);
+    zend_long now;
+
+    *owned = 1;
+    if (interval <= 0) {
+        return realpath(script, NULL);      /* historic path */
+    }
+
+    now = guard_policy_mono_seconds();
+    if (now - atomic_load(&guard_policy_cache_time) >= interval) {
+        guard_policy_cache_flush();
+        atomic_store(&guard_policy_cache_time, now);
+    }
+    for (int i = 0; i < GUARD_POLICY_CACHE_SIZE; i++) {
+        if (guard_policy_cache[i].script &&
+            guard_policy_cache[i].script_len == len &&
+            memcmp(guard_policy_cache[i].script, script, len) == 0) {
+            *owned = 0;
+            return guard_policy_cache[i].resolved;
+        }
+    }
+    {
+        char *resolved = realpath(script, NULL);
+        char *key;
+        guard_policy_cache_entry *e =
+            &guard_policy_cache[guard_policy_cache_next];
+
+        if (!resolved) {
+            return NULL;                    /* not cached: retry next time */
+        }
+        key = strdup(script);
+        if (!key) {
+            free(resolved);
+            return NULL;
+        }
+        free(e->script);
+        free(e->resolved);
+        e->script     = key;
+        e->script_len = len;
+        e->resolved   = resolved;
+        guard_policy_cache_next =
+            (guard_policy_cache_next + 1) % GUARD_POLICY_CACHE_SIZE;
+        *owned = 0;
+        return resolved;
+    }
+}
+
 void guard_apply_dir_policy(void)
 {
     const char *script = SG(request_info).path_translated;
+    char *resolved;
+    int owned;
+
     if (!script || !*script || guard_dir_policy_count == 0) {
         return;
     }
 
-    char *resolved = realpath(script, NULL);
+    GUARD_LOCK();
+    resolved = guard_policy_resolve(script, &owned);
     if (!resolved) {
+        GUARD_UNLOCK();
         return;
     }
 
@@ -632,17 +729,23 @@ void guard_apply_dir_policy(void)
             break;
         }
     }
+    GUARD_UNLOCK();
 
-    free(resolved);
+    if (owned) {
+        free(resolved);
+    }
 }
 
 void guard_free_dir_policies(void)
 {
-    /* Also drop the owner/group resolution memo (MSHUTDOWN). */
+    /* Also drop the owner/group resolution memo and the realpath cache
+     * (MSHUTDOWN). */
     free(guard_owner_memo_spec);
     guard_owner_memo_spec = NULL;
     free(guard_group_memo_spec);
     guard_group_memo_spec = NULL;
+    guard_policy_cache_flush();
+    atomic_store(&guard_policy_cache_time, 0);
 
     for (int i = 0; i < guard_dir_policy_count; i++) {
         free(guard_dir_policies[i].path);

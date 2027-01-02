@@ -62,7 +62,7 @@ php-guard 拦截以下内部函数：
 - 三种主要运行模式外加显式 `none`/`disabled` 状态。
 - 通过 `policy.d/` 实现目录策略（INI 风格文件按路径前缀覆盖模式和 allow-log；最长匹配优先）。
 - 扩展的规则/白名单语法：可选 `field=pattern` 条件（`file`、`backtrace_file`、`header`、`header.<Name>`、`user_agent`），支持 glob 通配符和引号包裹的值；条件之间为 AND；经典两字段规则完全兼容。
-- **Shell 归一化匹配**：对进程执行类函数（`exec`、`system`、`shell_exec`、`passthru`、`proc_open`、`popen`、`pcntl_exec`），规则同时针对归一化后的参数副本求值（剥离引号、解码 `\x`/八进制及 `$'…'` ANSI-C 转义、将 `${IFS}`/`$IFS` 展开为空格、折叠未引用的换行/制表符）。
+- **Shell 归一化匹配**：对进程执行类函数（`exec`、`system`、`shell_exec`、`passthru`、`proc_open`、`popen`、`pcntl_exec`），规则同时针对归一化后的参数副本求值（剥离引号、解码 `\x`/八进制及 `$'…'` ANSI-C 转义、将 `${IFS}`/`$IFS` 展开为空格、折叠未引用的换行/制表符），并在命令链包含解码器时解码编码的载荷 — `base64`/`base32`/十六进制（`xxd -r`）、嵌套层、gzip/zlib 数据块（zlib 构建）、`rev`，以及 `python -c` / `perl -e` / `php -r` 单行代码中的载荷。
 - **有界数组渲染**：数组参数渲染为 `[elem1 elem2 …]`（内联字符串/整数，最多 8 个元素，嵌套深度 1），使 `proc_open(['/bin/sh','-c',$cmd])` 和 `pcntl_exec` 的 argv 对规则可见。字符串键渲染为 `key=value`，因此诸如 `proc_open($cmd, $spec, $pipes, $cwd, ['LD_PRELOAD' => $path])` 的环境变量映射对规则可见（此前变量名位于键中，永远无法被匹配）。
 - 每请求日志行数上限（`guard.max_log_lines_per_request`，默认 1000）；达到上限后发出一个 `TRUNCATED` 行，后续行被抑制。
 - 日志文件大小上限（`guard.max_log_size`，默认 104857600 = 100 MiB）；超过上限后跳过写入并发出一次警告，直到文件被轮转。
@@ -72,7 +72,7 @@ php-guard 拦截以下内部函数：
 - 启动警告：当 `ffi.enable=true`（`FFI::cdef()` 可绕过钩子）、加载了 `imap` 扩展（`imap_open()` 已被钩住，但其 mailbox 参数是已知的 RCE 向量 — 警告要求用规则或目录策略覆盖它）、加载了 `mailparse`（属于 `sendmail`/`LD_PRELOAD` 攻击面）时；另有一条提示指出 `block_pattern` 是尽力而为的拒绝列表，以及当 `block_pattern` 在 `empty_rules_action=allow` 且无可用规则下运行时的警告（此时所有被钩住的调用都会被放行）。
 - `guard.empty_rules_action`（`allow` / `block` / `log`）控制无可用规则时的行为（**默认 `block`** — fail-closed）。
 - 可选的独立允许日志文件。
-- 规则文件 mtime 变化时自动重新加载（在 RINIT 中检查）。
+- 规则文件 mtime 变化时自动重新加载（在 RINIT 中检查；若设置了可选的 `guard.reload_interval` 节流，则每个 worker 最多每该秒数检查一次 — 此时干净请求的 `RINIT` 不产生任何 guard 系统调用）。
 - 规则、白名单与策略文件的加固加载：`O_NOFOLLOW`、按 `guard.policy_owner` / `guard.policy_group` 校验属主/属组、拒绝全局可写及非普通文件、4 MiB 大小上限。`guard.policy_dir` **目录本身**也接受相同的属主/属组与全局可写检查（在共享主机上，全局可写的策略目录会允许在加载过程中替换文件）；目录缺失时静默跳过。
 - 目录策略理解与 `php.ini` 相同的 `guard.mode` 词汇 — `log`、`block_all`、`block_pattern`、`none` / `disabled`。
 - 小规则集快速路径；≥ 200 条规则时使用哈希索引。单条 `*`（任意函数）规则不再禁用索引：通配规则保存在一个小型的旁路列表中，在哈希查找之后遍历。
@@ -149,7 +149,7 @@ sudo chmod 0755 /etc/php-guard/8.6/policy.d
 - 默认 `whitelist.conf`，安装到 `/etc/php-guard/<版本>/whitelist.conf`（无激活条目 — fail-closed）
 - logrotate 配置片段，安装到 `/etc/logrotate.d/php<版本>-guard`（每日轮转，保留 14 份，压缩；如运行 PHP-FPM 请取消 `postrotate` 钩子的注释）
 - fail2ban 过滤器，安装到 `/etc/fail2ban/filter.d/php<版本>-guard.conf`（按版本安装，如同 logrotate 片段；可用于封禁产生 BLOCK 事件的主机 — 参见"syslog 通道与 fail2ban"）
-- 企业微信通知器材料，位于 `/usr/share/php-guard/<版本>/`（`guard-notifier.py`、模板化的 `notifier.env.example`、`php<版本>-guard-notifier.service` 单元以及 `install-notifier.sh`）— 在运行安装器之前，`/etc` 中不会出现任何与通知器相关的内容，也不会启用任何服务；参见[以 systemd 服务安装](#以-systemd-服务安装ubuntu-软件包)
+- 企业微信通知器材料，位于 `/usr/share/php-guard/<版本>/`（`guard-notifier.py`、模板化的 `notifier.env.example`、`php<版本>-guard-webhook-notifier.service` 单元以及 `install-notifier.sh`）— 在运行安装器之前，`/etc` 中不会出现任何与通知器相关的内容，也不会启用任何服务；参见[以 systemd 服务安装](#以-systemd-服务安装ubuntu-软件包)
 - postinst 通过 `phpenmod` 为所有 SAPI 启用模块
 - prerm 通过 `phpdismod` 禁用模块
 
@@ -172,6 +172,7 @@ sudo make install
 
 - **必须有** `pthread.h` 和可用的 `pthread_mutex_lock`（日志写入锁在所有构建中都使用，不限于 ZTS）；仅当 libc 自身不提供该符号时才添加 `-lpthread`（glibc ≥ 2.34 自带）。
 - 探测 `sys/random.h` / `sys/syscall.h`：当 `getrandom(2)` 路径无法编译时，configure 会警告 `request_id` 将改用 `/dev/urandom`，而不是等到稍后才失败。
+- 自动检测 `zlib.h` / `libz`（`--enable-guard-zlib`）：存在时，shell 归一化器可以解压 gzip/zlib 载荷（`base64 -d | gunzip`）；不存在时 — 或使用 `--disable-guard-zlib` — 压缩载荷保持编码状态，其余所有解码器不受影响（`php -i` 显示 `Payload inflate`）。与 PCRE2 一样，它使用的是 PHP 自身在发行版构建中已经链接的共享 libz。
 
 #### 源码结构
 
@@ -216,6 +217,13 @@ guard.error_log_hook=0
 guard.log_request_vars=0
 guard.redact_putenv=1
 guard.log_channel=file
+guard.log_format=text
+guard.include_filter=
+guard.test_rule=
+guard.incoming_request_id_header=
+guard.log_buffer=0
+guard.log_buffer_size=65536
+guard.reload_interval=0
 ```
 
 所有设置为 `PHP_INI_SYSTEM`。目录级覆盖通过策略文件实现。
@@ -240,6 +248,13 @@ guard.log_channel=file
 - `guard.log_request_vars` → `0`（关闭；`1` 在 BLOCK 行上捕获 `$_GET`/`$_POST`/`$_COOKIE`）
 - `guard.redact_putenv` → `1`（开启；`1` 在日志中以 ERE 形态替换变量名形似机密的 `putenv()` 参数的值，`0` 原样记录值 — 匹配始终看到原始参数）
 - `guard.log_channel` → `file`（`file` / `syslog` / `both`）
+- `guard.log_format` → `text`（历史上的管道/制表符格式；`json` 每行写入一个 JSON 对象 — 见日志格式）
+- `guard.include_filter` → 空（关闭；以逗号分隔的路径前缀列表 — 加上表示"任意流包装器"的特殊 `://` 条目 — 将 `guard.include_hook` 可见性钩子收窄到仅感兴趣的 include，例如 `/tmp/,/dev/shm,php://,://`）
+- `guard.test_rule` → 空（关闭；仅限 CLI/phpdbg — 离线规则测试器，见下文）
+- `guard.incoming_request_id_header` → 空（关闭；设置为 HTTP 头名称（如 `X-Request-ID`）时，该头的值成为本请求每条 guard 日志行的 `request_id` — 与代理/APM 关联；头缺失或不安全时回退到内部生成的 id）
+- `guard.log_buffer` → `0`（关闭；每行同步写入；`1` 开启后 LOG 行按请求缓冲并一次性批量写入 — 见日志格式）
+- `guard.log_buffer_size` → `65536`（64 KiB；LOG 缓冲超过该字节数时立即写出，`0` 禁用上限）
+- `guard.reload_interval` → `0`（每次请求都执行规则/白名单文件的 `mtime` 检查以及目录策略的脚本路径解析 — 历史行为；设为 `N` 秒后，每个 worker 对这两项最多每 N 秒执行一次，因此未触发任何被钩住函数的请求在 `RINIT` 中不会产生任何 guard 系统调用 — 见性能）
 
 `guard.empty_rules_action` 控制 `block_pattern` 模式下无可用规则时的行为（**默认 `block`** — fail-closed）：
 
@@ -274,6 +289,41 @@ guard.log_channel=file
 | 空值 | `(redacted:empty)` |
 
 超过 4096 字节的捕获使用开区间（`{4096,}`），因为该值可能已被 `guard.max_arg_length` 截断。含空白或不可打印字节的值回退为 `[^[:space:]]{N}` / `.{N}`。当键名转为小写后包含 `password`、`passwd`、`pwd`、`pass`、`secret`、`token`、`apikey`、`api_key`、`auth`、`authorization`、`credential`、`private`、`session`、`sessid`、`csrf`、`key`、`jwt`、`preload` 之一（有意采用子串匹配 — `monkey` 也会被脱敏），或长度达到 256 个字符及以上时，该键被视为机密。启用 `guard.redact_putenv=1` 后，同一测试也应用于 `putenv("NAME=VALUE")` 参数的变量**名**：`putenv("SECRET=abc123")` 记录为 `SECRET=[A-Za-z0-9]{6}`，而规则仍看到 `SECRET=abc123`。设置 `guard.redact_putenv=0` 可原样记录 `putenv()` 的值。
+
+`guard.log_format` — 文件通道的行格式。`text`（默认）逐字节保留历史上的管道/制表符布局。`json` 每行写入一个 JSON 对象，字段相同且带类型（`pid` 和 `line` 是数字；缺失的请求字段为 `null`）— 面向偏好结构化记录而非按 `" | "` 切分的日志采集器（Filebeat/Vector/fluent-bit）和 SIEM 管道。syslog 通道不受影响。软件包附带的通知器守护进程可解析两种格式。
+
+`guard.include_filter` — `guard.include_hook` 可见性钩子的可选快速预过滤器。框架应用每个请求会包含数百个文件；设置该过滤器后，凡不以任一配置前缀开头 — 或对于特殊 `://` 条目，不含流包装器标记 — 的路径都会完全跳过指示符扫描、include 规则求值和日志写入。示例：
+
+```ini
+guard.include_hook=1
+guard.include_filter=/tmp/,/dev/shm,/proc/,php://,data://,://
+```
+
+条目是路径/包装器前缀（`/tmp/` 匹配 `/tmp/staging/x.php`；`php://` 匹配 `php://input`）；条目 `://` 匹配路径中任意位置的任何流包装器。为空（默认）时保持原有行为：检查每个被包含的路径。该过滤器只收窄*被记录*的内容 — 它从不阻断，exec 系列钩子也不受影响。
+
+`guard.test_rule` — 离线规则测试器，仅限 CLI/phpdbg。设置为 `<函数> <参数>` 时，guard 在请求启动时打印哪些已加载规则和白名单条目匹配该示例调用（原始与 shell 归一化后）以及每种运行模式会做什么，然后在该请求的剩余部分强制 `guard.mode=none`：
+
+```bash
+php -d extension=guard.so \
+     -d guard.rules_file=/etc/php-guard/8.6/rules.conf \
+     -d 'guard.test_rule=exec rm -rf ${IFS}/tmp' -r '1;'
+```
+
+`-r` 的载荷必须非空（`1;` 是空操作语句）：当 `-r` 代码编译为 NULL op-array 时，PHP 7.0–7.4 会以状态 254 退出，而空字符串在这些版本上总是产生这种情况。`guard.test_rule_file` 可选地提供文件上下文，供带 `file=` 条件的规则匹配（即调用本应发生所在的文件）。更友好的前端是 `tools/test-rule.php`（参见 README 中的 [Repository Contents](../README.md#repository-contents)）：
+
+```bash
+php tools/test-rule.php --func=exec --args="c'u'rl http://10.0.0.1/x" \
+    --rules=examples/paranoid-read-only.rules.conf \
+    --file=/var/www/html/index.php
+```
+
+值包含 `|` 或 `&` 时请加引号（`-d 'guard.test_rule="…"'`）— PHP 将未加引号的 `-d` 值解析为 INI 表达式。在 web SAPI 上该设置会被拒绝并发出启动警告、完全被忽略，因此 `php.ini` 中的杂散条目永远不会在生产池上禁用 guard。
+
+`guard.incoming_request_id_header` — 可选的代理/APM 关联。设置为 HTTP 头名称（如 `X-Request-ID`）后，guard 在构建本请求第一条日志行时在 `$_SERVER`（`HTTP_X_REQUEST_ID`）中查找该头，并将其值用作本请求每条日志行的 `request_id` — 因此 BLOCK 事件携带反向代理、CDN 或 APM 已经记录的精确关联键，guard 行无需对照表即可加入分布式追踪。该值仅在为可打印 ASCII、不含空白或日志行分隔符（`|`、制表符、引号、反斜杠）且不超过 128 字节时原样使用；其他情况（头缺失、为空、二进制、过长）回退到内部生成的 id。`PHP_INI_SYSTEM`，默认为空。
+
+`guard.log_buffer` — 按请求缓冲 LOG 行（可选，默认关闭；设为 `1` 开启）。LOG 行被追加到每请求缓冲区，而不是逐行写入；缓冲区在 (a) 请求关闭时、(b) 每条同步行 — `BLOCK`/`ALLOW`/`TRUNCATED` — 之前，以及 (c) 超过 `guard.log_buffer_size` 时写出，因此文件保持时间顺序。只产生 LOG 的请求在运行期间付出零写系统调用，长请求的 LOG 行成批落盘。BLOCK 证据从不缓冲 — 崩溃或 `kill` 不会丢失它。默认关闭，因为默认模式是 `log`：审计行必须在事件发生的那一刻落盘（对 `tail -f` 可见），并在请求被直接杀死而未执行关闭阶段时仍然保留（PHP-FPM 的 `request_terminate_timeout` 发送 SIGTERM），因此 `guard.log_buffer=0` 保持历史的逐行写入行为。syslog 通道（仅 BLOCK 事件）不受影响。
+
+`guard.log_buffer_size` — LOG 缓冲的写出上限（字节，默认 65536 = 64 KiB）：缓冲字节超过该大小时立即写出。它在 `guard.max_log_lines_per_request` 之外限制了单个请求在 LOG 洪水中可占用的内存。`0` 禁用上限（仅在请求结束/同步行之前写出）。
 
 ## 目录策略
 
@@ -404,11 +454,23 @@ imap_open  \{
 - 剥离单引号和双引号（`c'a't /etc/passwd` → `cat /etc/passwd`）；
 - 解码 `\x` 十六进制、八进制和 `$'…'` ANSI-C 转义序列（`$'ca\x74'` → `cat`）；
 - 将 `${IFS}` 和裸 `$IFS` 展开为空格（`cat${IFS}/etc/passwd` → `cat /etc/passwd`）；
-- 折叠未引用的换行、回车和制表符为空格。
+- 折叠未引用的换行、回车和制表符为空格；
+- **对绝对路径词中的通配符 glob 按文件系统展开**，与执行 shell 的行为一致（`/b?n/c?t` → `/bin/cat`），因此针对真实二进制的规则能捕获混淆后的调用；多个匹配结果按词法顺序展开为以空格连接的列表（shell 会排序路径名展开；这里使用字节序，因此结果在不同文件系统和区域设置下是确定性的），glob 无匹配（或超出有界扫描）的词保持其字面形式；
+- **当命令链中包含解码器时解码编码的载荷**，并将解码后的可打印文本追加到归一化副本，因此规则匹配的是 shell 实际将执行的内容而非密文。解码过程识别常见的加载器形态，并持续展开嵌套层（最多三层）：
+  - 管道解码器 — `base64 -d`（也包括 `openssl enc -d -base64` / `openssl base64 -d`）、`base32 -d`、`xxd -r -p`（十六进制）：命令中每个 token 形态的词都会被解码（`echo <b64>|base64 -d|sh`、`echo <hex>|xxd -r -p|sh`）；解码结果本身仍是 token 的 token 会再次解码，因此 `echo <b64 of b64>|base64 -d|base64 -d|sh` 会得到最内层的载荷；
+  - 压缩 — 解码后的数据块若不是可打印文本而是 gzip/zlib 流（`base64 -d | gunzip` / `zcat` 加载器形态），则在构建检测到 zlib 时被解压（每个数据块最多 8 KiB；`--enable-guard-zlib`，自动检测；`php -i` 显示 `Payload inflate => zlib …`）。没有 zlib 时压缩数据块保持编码状态；bzip2/xz/zstd/lz4 流在任何构建上都无法继续展开；
+  - `rev` — 反转后的归一化命令会作为额外的匹配候选提供，因为那正是下一个管道阶段收到的文本（`echo '<reversed>'|rev|sh`）；
+  - 接收内联代码的解释器 — `python -c`、`perl -e`/`-E`、`php -r`/`-R`、`ruby -e`、`node -e`：载荷是代码*内部*的字符串字面量（`php -r 'eval(base64_decode("…"));'`、`python3 -c "import base64;exec(base64.b64decode('…'))"`），因此会扫描原始参数中嵌入的 base64/base64url（16 个以上字符）和十六进制串，并逐个解码。
+
+  该过程从不执行任何内容，并在每个维度上都有界（每段文本最多 4 个 token 和 8 个嵌入串，嵌套深度 3，每个数据块最多 8 KiB 解压输出，每次调用最多追加 32 KiB 载荷）。它只会*增加*匹配候选 — 原始参数的匹配仍先行执行 — 不包含上述解码器的命令其归一化结果与之前完全相同（没有 `base64 -d` 时 base64 形态的词保持原样）。
+
+这两项新增只会为规则引擎*增加*匹配候选（fail-safe：只多阻断，从不少阻断），并且在现有的单次归一化通道内运行 — 对于本就付出 `fork`/`execve` 代价的进程执行调用的冷路径而言只有几微秒。
 
 原始或归一化形式任一命中规则即阻断。这关闭了这些函数经典的引号和 `${IFS}` 绕过 — 但仍是最佳努力启发式，非保证（见安全注意事项）。
 
 整个字符串化参数串（原始与归一化）均受 `guard.max_arg_length` 约束。
+
+**规则匹配引擎。** 当构建主机具有 libpcre2-8 时，规则以 PCRE2 (JIT) 编译 — 这与 PHP 7.3+ 在发行版构建中已经加载的库相同，因此 JIT 匹配器通常胜过 glibc 的 `regexec()`，且不需要额外的库页面。`--disable-guard-pcre2`（或构建主机没有头文件/库）则编译未改动的 POSIX ERE 路径；两种情况下规则语法与语义完全相同，`php -i` 显示当前启用的引擎。
 
 ## 日志格式
 
@@ -421,6 +483,14 @@ imap_open  \{
 在 `mode=log` 模式下 `rule` 字段同样会被分类：白名单和规则会对每条被记录的调用进行评估（从不阻断），因此 `rule` 记录了调用为何通过 — `(whitelist)`、匹配到的规则模式（包括在 `block_pattern` 模式下会阻断的规则），或两者均未命中时保持为空。通知器的 `LOG_HIT_FILTER` 依赖该信息。
 
 时间戳为 ISO-8601 UTC、毫秒精度（`2026-12-24T15:00:00.123Z`），因此 guard 行可与访问日志、journald 和通知器明确关联，同一秒内的突发仍可排序。
+
+### 缓冲的 LOG 写入（guard.log_buffer）
+
+启用 `guard.log_buffer=1`（可选 — 默认为 `0`，每行在发生时即写入）时，LOG 行**按请求缓冲**，成批到达文件 — 在请求结束时、缓冲超过 `guard.log_buffer_size` 时，或恰在下一条同步行之前。`BLOCK`、`ALLOW` 和 `TRUNCATED` 行总是在产生的那一刻同步写入，且写它们之前会先写出缓冲，文件保持时间顺序。通过 `tail -f` 观察日志的运维应预期长请求的 LOG 行在请求结束后出现；fail2ban 不受影响（它只匹配 `| BLOCK |` 行，这些行是同步的），通知器本就异步 tail。每行内的 request_id、IP/host/URI 上下文与时间戳不变 — 改变的只是 `write` 的时刻。C 侧的流重新验证（dev/inode 检查至多每秒一次）发生在缓冲写出时，因此长请求期间的轮转同样被接手。
+
+**`pcntl_fork()` 与缓冲区。** 请求进行中由 `pcntl_fork()` 创建的子进程会继承父进程内存的副本 — 其中包括已缓冲的 LOG 行。扩展挂钩 `pcntl_fork()` 仅为一个目的：在子进程中（调用返回 `0`）立即丢弃继承的缓冲区，因此 fork 之前记录的行只会由父进程在其关闭时写入一次。随后两个进程各自正常缓冲并刷写自己 fork 之后的行（各自带有自己的 `pid`）。该挂钩对策略是透明的 — 不做规则求值、不产生日志行，`pcntl_fork()` 不是可阻断的 sink — 子进程沿用父进程的 `request_id`，因为它继续的是同一个请求。未启用 `guard.log_buffer=1` 时无需重置任何内容，该挂钩只是直接透传。
+
+默认关闭的原因：默认模式是 `log`，而审计行在产生的那一刻价值最高 — 对正在查看日志的运维可见，并且在请求未执行关闭阶段就终止（崩溃、`kill -9`，或 PHP-FPM 在 `request_terminate_timeout` 时发送的 SIGTERM）时仍然留在磁盘上。这类请求被缓冲的 LOG 行会丢失。在 LOG 洪水场景下开启该选项是合理的取舍；BLOCK 证据从不依赖它。
 
 ### 请求变量捕获（BLOCK 行）
 
@@ -439,6 +509,19 @@ imap_open  \{
 - `action` 为 `BLOCK`、`LOG`、`ALLOW`、`NONE` 或合成的 `TRUNCATED`（达到每请求日志行数上限）之一。
 - `rule` 可为合成值：`(no_rules)`（`block_pattern` 模式下空规则集）或 `(oversize_args)`（参数捕获超过 `guard.max_arg_length` 且调用 fail-closed）。
 - 被 `guard.max_arg_length` 截断的参数捕获以字面标记 ` ...[guard:TRUNCATED]` 结尾。
+
+### JSON 日志行（guard.log_format=json）
+
+`guard.log_format=json` 将同样的信息以每行一个 JSON 对象写入，供偏好结构化记录的日志采集器和 SIEM 管道使用：
+
+```json
+{"ts":"2026-12-24T15:00:00.123Z","pid":12345,"request_id":"…","ip":"192.168.1.100","host":"example.com","uri":"/index.php","method":"GET","user_agent":"Mozilla/5.0","func":"exec","args":"ls | grep foo","file":"/var/www/app.php","line":42,"action":"BLOCK","rule":"\\b(rm|curl)\\b","backtrace":"…","request_vars":null,"referer":null}
+```
+
+- 每行携带**相同的键集**：`ts`、`pid`、`request_id`、`ip`、`host`、`uri`、`method`、`user_agent`、`func`、`args`、`file`、`line`、`action`、`rule`、`backtrace`、`request_vars`、`referer`。
+- `pid` 和 `line` 是 JSON 数字；SAPI 缺失的请求字段（CLI 运行、缺失头部）为 `null` 而非 `-`；未捕获任何内容时 `backtrace`/`request_vars` 为 `null`，`""` 对应文本格式的空 rule 字段。
+- 字段值是**原始**值并带 JSON 字符串转义（`"`、`\`、控制字符写作 `\n`/`\u00XX`）；≥ 0x80 的字节原样通过。
+- 该行在与文本格式相同的单个缓冲区中构建，因此每事件开销相同；syslog 通道不受影响；软件包附带的通知器守护进程可解析两种格式。
 
 ### CLI 上下文
 
@@ -479,15 +562,22 @@ fail2ban 本身不是软件包依赖：只有在你启用 jail 时过滤器才�
 
 ## 企业微信通知器
 
-参见 `guard-notifier.py` 和 `notifier.env.example`。通知器是独立进程，tail 守护日志并将事件转发到企业微信 webhook — 不要合并到 PHP 请求路径。
+参见 `guard-notifier.py` 和 `notifier.env.example`。通知器是独立进程，tail 守护日志并将事件转发到 webhook — 不要合并到 PHP 请求路径。
+
+**提供商。** 内置四个 webhook 提供商，仅由你设置的变量决定：企业微信（WeChat Work）markdown webhook、Slack incoming webhook（`{"text": …}`）、Discord webhook（`{"content": …}`），以及接受 JSON 主体（Mattermost、Rocket.Chat、自建收集器）的通用 JSON webhook（`{"text": …}`）。一个事件会发往其通道的**每个**已配置目的地，并且需要任意提供商的一个 BLOCK URL。现有仅企业微信的配置保持不变。增加提供商不会给 PHP 请求带来任何开销 — 通知器异步 tail 日志。
+
+两种 guard 日志格式均可识别：经典文本格式和 `guard.log_format=json` 行。
 
 配置（环境变量，见 `notifier.env.example`）：
 
 | 变量 | 默认值 | 含义 |
 |------|--------|------|
-| `WECOM_URL_BLOCK` | —（必填） | BLOCK 事件 webhook |
-| `WECOM_URL_ALLOW` | 空 | ALLOW 事件 webhook |
-| `WECOM_URL_LOG` | 空 | LOG 事件 webhook |
+| `WECOM_URL_BLOCK` | —（见注） | BLOCK 事件的企业微信 webhook；需要任意提供商的至少一个 `*_URL_BLOCK` |
+| `WECOM_URL_ALLOW` | 空 | ALLOW 事件的企业微信 webhook |
+| `WECOM_URL_LOG` | 空 | LOG 事件的企业微信 webhook |
+| `SLACK_URL_BLOCK/ALLOW/LOG` | 空 | 三个通道的 Slack 目的地 |
+| `DISCORD_URL_BLOCK/ALLOW/LOG` | 空 | 三个通道的 Discord 目的地 |
+| `WEBHOOK_URL_BLOCK/ALLOW/LOG` | 空 | 三个通道的通用 JSON webhook 目的地 |
 | `PHPGUARD_LOG` | `/var/log/php<版本>-guard.log` | 要 tail 的 guard 日志：可以是单个路径、逗号分隔的路径列表和/或 shell 通配符 — 例如 `/var/log/php8.6-guard.log,/home/*/guard-cli.log`。覆盖普通用户运行 PHP CLI 的情况 — 其 guard 日志不是 FPM 池写入的全局文件。字面路径即使文件尚不存在也会被跟随（`tail -F` 等待）；通配符条目每 30 秒重新扫描，启动后创建的日志文件会被自动接手。软件包附带的示例配置在构建时按包的 PHP 版本模板化 |
 | `MIN_ACTION` | `BLOCK` | 转发的最低动作级别（`LOG` < `ALLOW` < `BLOCK`） |
 | `ALLOW_FUNC_FILTER` | 空 | 逗号列表：仅这些函数产生 ALLOW 通知 |
@@ -495,8 +585,8 @@ fail2ban 本身不是软件包依赖：只有在你启用 jail 时过滤器才�
 | `BLOCK_FUNC_FILTER` | 空 | 与 `LOG_FUNC_FILTER` 相同的规则，作用于 BLOCK 通知 |
 | `LOG_HIT_FILTER` | 空 | LOG 通知的命中类型过滤（逗号列表）：`whitelist`（命中 whitelist.conf）、`blacklist`（命中 rules.conf 规则或阻断策略，如 `(block_all)`/`(no_rules)`）、`none`（无规则命中）。无效条目会被忽略；为空或全部无效 = 所有命中 |
 | `DEDUP_WINDOW` / `BATCH_WINDOW` / `BATCH_MAX` | `300` / `15` / `30` | 去重窗口（秒）、批量窗口（秒）、每批最大事件数 |
-| `RATE_LIMIT_PER_MIN` | `18` | 每分钟最大消息数；WeCom errcode `45009` 额外休眠 60 秒 |
-| `MAX_CONTENT` | `3800` | 消息最大大小（字节） |
+| `RATE_LIMIT_PER_MIN` | `18` | 每分钟最大消息数；WeCom errcode `45009` 和 Slack/Discord HTTP `429` 额外休眠（上限 60 秒） |
+| `MAX_CONTENT` | `3800` | 消息最大大小（字节）；Slack/Discord 消息还受其 API 进一步限制（3000 / 2000 字节） |
 | `NOTIFIER_SOURCE_LABEL` | 空 | 硬编码的 `src: …` 来源标签；为空时自动解析（主机名 → FQDN → `HTTP_HOST` → `REMOTE_ADDR`） |
 | `NOTIFIER_LANG` | `en` | 通知器自身输出（`--check`/`--test`、错误消息）及 WeCom 通知内静态标签的消息语言：`en`（默认）、`zh`（中文）、`pl`（波兰语）。可被 `--lang` 命令行参数覆盖。事件数据（函数名、URL、规则、动作）永不翻译 |
 | `NOTIFIER_EXFIL_GUARD` | `1` | 开启 exfil guard：脱敏形似机密的值（`password=`、`token=`、`api_key=` 等 → `***`）并剥离 URI 查询串。扩展已脱敏为 ERE 形态的值（`password=[a-z0-9]{7}`）按原样转发 — 再次遮盖会破坏编写规则的提示 |
@@ -504,7 +594,7 @@ fail2ban 本身不是软件包依赖：只有在你启用 jail 时过滤器才�
 | `NOTIFIER_INCLUDE_BACKTRACE` | `0` | 通知中包含 `bt:` |
 | `NOTIFIER_INCLUDE_URI_QUERY` | `0` | 包含（已脱敏的）URI 查询串 |
 | `NOTIFIER_ARG_MAX` / `NOTIFIER_BT_MAX` | `80` / `160` | 通知中 args/backtrace 字段的最大长度 |
-| `NOTIFIER_ALLOWED_WEBHOOK_HOSTS` | `qyapi.weixin.qq.com` | webhook 主机白名单 |
+| `NOTIFIER_ALLOWED_WEBHOOK_HOSTS` | `qyapi.weixin.qq.com,hooks.slack.com,discord.com,discordapp.com` | webhook 主机白名单（设置时为穷举；通用 JSON webhook 请添加你自己的主机） |
 
 通知器内置的加固：
 
@@ -523,7 +613,7 @@ fail2ban 本身不是软件包依赖：只有在你启用 jail 时过滤器才�
 |------|---------|
 | `guard-notifier.py` | 通知器脚本（opt-in 时安装到 `/etc/php-guard/<版本>/`） |
 | `notifier.env.example` | 示例配置（opt-in 时安装为 `notifier.env`；`@PHP_VER@` 占位符在软件包构建时替换） |
-| `php<版本>-guard-notifier.service` | systemd 单元，按此 PHP 版本渲染 |
+| `php<版本>-guard-webhook-notifier.service` | systemd 单元，按此 PHP 版本渲染 |
 | `install-notifier.sh` | 安装器/卸载器 |
 
 在**软件包安装之后**安装通知器（以 PHP 8.6 为例）：
@@ -536,15 +626,15 @@ sudo /usr/share/php-guard/8.6/install-notifier.sh
 
 - `/etc/php-guard/8.6/guard-notifier.py` — 通知器脚本（模式 0755）；
 - `/etc/php-guard/8.6/notifier.env` — 配置，仅在首次安装时从示例复制（模式 0600 — 存放你的 webhook 密钥；重新运行安装器永远不会覆盖它）；
-- `/etc/systemd/system/php8.6-guard-notifier.service` — 单元（位于 `/etc/systemd/system`，因为它是本地管理的单元，不同于位于 `/usr/lib/systemd/system` 的 `php8.6-fpm.service`）— **安装为禁用状态**；不会自动启用或启动任何东西。
+- `/etc/systemd/system/php8.6-guard-webhook-notifier.service` — 单元（位于 `/etc/systemd/system`，因为它是本地管理的单元，不同于位于 `/usr/lib/systemd/system` 的 `php8.6-fpm.service`）— **安装为禁用状态**；不会自动启用或启动任何东西。
 
-安装器随后打印信息和后续步骤的命令：编辑配置、发送测试消息，以及 `systemctl enable --now php8.6-guard-notifier`。
+安装器随后打印信息和后续步骤的命令：编辑配置、发送测试消息，以及 `systemctl enable --now php8.6-guard-webhook-notifier`。
 
 单元内容：
 
 ```ini
 [Unit]
-Description=php8.6-guard WeCom Webhook Notifier
+Description=php8.6-guard Webhook Notifier
 Documentation=https://github.com/wieslawgolec/php-guard#readme
 After=network.target
 
@@ -552,6 +642,7 @@ After=network.target
 Type=simple
 EnvironmentFile=-/etc/php-guard/8.6/notifier.env
 ExecStart=/usr/bin/python3 /etc/php-guard/8.6/guard-notifier.py
+ExecReload=/bin/kill -USR1 $MAINPID
 Restart=always
 RestartSec=5
 RestartPreventExitStatus=2
@@ -586,8 +677,8 @@ sudo python3 /etc/php-guard/8.6/guard-notifier.py --test    # 每个已配置 we
 服务在执行任何操作之前会检查配置：缺失、为空或仍是占位符的 `WECOM_URL_BLOCK`，或任何无效的 webhook URL（非 `https`、带凭据、主机不在 `NOTIFIER_ALLOWED_WEBHOOK_HOSTS` 内），会使通知器把问题打印到 stderr（→ journal）并以退出码 **2** 结束。单元设置 `RestartPreventExitStatus=2`，它针对该退出码停止 `Restart=always` — 因此在配置好之前启动服务只会报告一次问题并保持停止，而不是每 5 秒重启循环：
 
 ```bash
-sudo systemctl start php8.6-guard-notifier
-journalctl -u php8.6-guard-notifier     # 显示需要修复的确切内容
+sudo systemctl start php8.6-guard-webhook-notifier
+journalctl -u php8.6-guard-webhook-notifier     # 显示需要修复的确切内容
 ```
 
 配置修复后（`--check` 通过、`--test` 成功），`systemctl start`（或 `enable --now`）正常运行守护进程。任何其他退出（崩溃、`SIGKILL` 等）仍会像以前一样在 `RestartSec=5` 后重启。
@@ -595,12 +686,12 @@ journalctl -u php8.6-guard-notifier     # 显示需要修复的确切内容
 #### 服务管理
 
 ```bash
-sudo systemctl start    php8.6-guard-notifier
-sudo systemctl stop     php8.6-guard-notifier
-sudo systemctl restart  php8.6-guard-notifier
-sudo systemctl status   php8.6-guard-notifier
-sudo systemctl enable   php8.6-guard-notifier    # 开机自启
-sudo systemctl disable  php8.6-guard-notifier    # 不开机自启
+sudo systemctl start    php8.6-guard-webhook-notifier
+sudo systemctl stop     php8.6-guard-webhook-notifier
+sudo systemctl restart  php8.6-guard-webhook-notifier
+sudo systemctl status   php8.6-guard-webhook-notifier
+sudo systemctl enable   php8.6-guard-webhook-notifier    # 开机自启
+sudo systemctl disable  php8.6-guard-webhook-notifier    # 不开机自启
 ```
 
 #### 升级与移除
@@ -639,6 +730,10 @@ sudo systemctl disable  php8.6-guard-notifier    # 不开机自启
 新上限增加整数比较和 `fstat()` — 本地文件系统可忽略。
 
 日志流按路径缓存（打开一次，每行 `flock` + `fflush`）而不是每行 open/`fstat`/close：每次被记录的调用节省约 2–3 次系统调用，这在上限所防御的洪水场景中恰好重要。轮转在约 1 秒内自动被接手：`create` 风格（新 inode）重新打开流，`copytruncate` 通过每次写入的大小检查恢复。在 rename 与下一次重新验证之间写入的行落入已轮转的文件（数据保留在旧文件中）。
+
+LOG 写入可以被批量化：启用 `guard.log_buffer=1`（可选，默认 `0`）时，LOG 行被追加到按请求的缓冲区 — 每个事件没有互斥锁、`flock`、`fflush` — 缓冲在请求结束时、下一条同步（BLOCK/ALLOW）行之前，或达到 64 KiB 上限（`guard.log_buffer_size`）时用一次 `fwrite` 写出。BLOCK/ALLOW 行保持同步路径（加锁 + `flock` + `fflush`）与之前完全一致，默认的 `guard.log_buffer=0` 保持逐行写入。在洪水下的 `log` 模式中，这消除了每事件的大部分系统调用开销，同时保持文件的时间顺序。
+
+**每请求的启动开销（`RINIT`）。** 未触发任何被钩住函数的请求在 guard 中只做两项文件系统检查：对规则文件和白名单文件的 `stat()` 以发现规则变更（两次系统调用），以及在配置了 `guard.policy_dir` 时对脚本路径执行 `realpath()` 以进行目录策略查找（少量 `readlink()` 调用，路径的每个组件一次）。`guard.reload_interval=N` 将两者都移出热路径：每个 worker 最多每 N 秒执行一次 `mtime` 检查并重新解析策略路径，因此其余每个请求的 `RINIT` 都不会产生任何 guard 系统调用（在一个处理 20 个请求的 worker 上用 `strace` 实测：默认设置下 20 次 `stat()` + 20 次 `realpath()`，`reload_interval=60` 时各 1 次）。代价是延迟 — 规则变更在 N 秒内生效，而不是在下一个请求时生效；脚本路径符号链接拓扑的变更也在 N 秒内被看到 — 因此对于繁忙的进程池建议在 1–5 秒范围内选择 N，而规则很少变更且必须立即生效时保持 `0`。`guard_reload()` 从不受该间隔延迟。
 
 ## 安全注意事项
 
@@ -699,6 +794,8 @@ php-guard 拦截一个**固定的**内部函数列表和 `eval()`。它记录每
 日志流跨请求保持打开，并最多每秒一次按日志路径的身份（dev/inode）重新验证，因此 `logrotate` 的 `create` 在约 1 秒内被检测到，`copytruncate` 立即被检测到。因此，为了正确性不再需要 `postrotate` 重载 — 它只在外部权限更改后重新打开时才有用。
 
 Ubuntu 软件包附带示例 `/etc/logrotate.d/php<版本>-guard` 配置片段（每日轮转，保留 14 份，压缩，`delaycompress`）；如运行 PHP-FPM 请取消 `postrotate` 重载钩子的注释。
+
+通知器守护进程自行跟随轮转：每个 `PHPGUARD_LOG` 条目由 `tail -F` 跟随，rename/create 后按名称重新打开路径，因此轮转过程中不会丢失事件。`kill -USR1`（或 `systemctl reload php<版本>-guard-webhook-notifier` — 单元为此内置了 `ExecReload`）要求守护进程**立即重新扫描**日志规格，而不是最多等 30 秒才发现通配符新建的文件；健康的 tail 不会被重启，因此不会重复读取或重复。
 
 `guard.max_log_size` 在文件超过配置大小时停止写入 — 这是安全阀，不能代替轮转。一旦超过阈值，扩展跳过对该路径的进一步写入，直到文件被轮转或截断。
 
@@ -768,6 +865,8 @@ php-guard 钩住固定列表的内部函数和 `eval()`。以下已知执行汇*
 
 当文件 `mtime` 变化时，规则和白名单在 `RINIT` 中重新加载。写文件与下一个请求的 `RINIT` 之间存在窗口，期间新规则尚未激活。也存在竞态：某些文件系统上 `mtime` 分辨率粗糙（1 秒），因此快速的修改-修改循环可能被错过。目录策略仅在 `MINIT` 时加载 — 更改需要 FPM 重新加载。
 
+设置 `guard.reload_interval=N` 后，第一个窗口在每个 worker 上扩大到最多 N 秒（间隔之间会跳过 `mtime` 检查本身）；第二个竞态保持不变，`guard_reload()` 仍然立即生效。两个文件的 mtime 在加载时被记录，因此 worker 启动后的第一个请求不会再次加载刚刚读取过的规则文件（规则警告在启动时只打印一次，而不是每个阶段各一次）。
+
 ### `assert()` 是遗留
 
 `assert()` 因历史原因被钩住。在 PHP 7.2+ 上，它默认不将字符串参数作为代码评估（`zend.assertions` 控制编译，字符串评估在 PHP 7.2 中移除）。钩子无害但在现代 PHP 上不提供保护。不要依赖它。
@@ -778,7 +877,9 @@ php-guard 钩住固定列表的内部函数和 `eval()`。以下已知执行汇*
 
 ### `request_id` 唯一性
 
-`request_id` 在 RINIT 中生成为 `<boot16>-<rnd16>-<pid>-<纳秒>-<计数器>`：`/proc/sys/kernel/random/boot_id` 的前 16 个十六进制字符（每主机-启动唯一）、来自 `getrandom(2)` 的 64 个新鲜随机位（回退到 `/dev/urandom`）、pid、纳秒时间戳和每进程计数器。boot 段即使在降级的回退路径上也保证跨主机、跨启动的唯一性（否则两个主机上同一秒的相同 pid 会碰撞）。
+`request_id` **在请求的第一条被记录事件时惰性生成**（不在 `RINIT` 中） — 从未触发被钩住函数的请求不为熵抽取、时钟读取或格式化付出任何代价。设置了 `guard.incoming_request_id_header` 且头存在时，代理提供的值取代生成的 id（校验为不含日志行分隔符的可打印 ASCII、至多 128 字节，因此客户端无法伪造或拆分 guard 行）；否则使用下述格式。
+
+生成的 id 为 `<boot16>-<rnd16>-<pid>-<纳秒>-<计数器>`：`/proc/sys/kernel/random/boot_id` 的前 16 个十六进制字符（每主机-启动唯一）、来自 `getrandom(2)` 的 64 个新鲜随机位（回退到 `/dev/urandom`）、pid、纳秒时间戳和每进程计数器。boot 段即使在降级的回退路径上也保证跨主机、跨启动的唯一性（否则两个主机上同一秒的相同 pid 会碰撞）。
 
 该回退仅在 `getrandom(2)` 和 `/dev/urandom` 都失败时才可达 — 实际上意味着主机已损坏。此时随机段混合时间、pid、栈地址（由 ASLR 随机化）和 `rand()`，取代之前的 `time() ^ rand()`（glibc 上 `rand()` 以常量播种，可被轻易猜出），并且扩展发出一次性 `E_WARNING`（"request_id entropy degraded … falling back to weak sources"），使降级的进程可见。该回退仍非密码学安全：在这条路径上请将 `request_id` 视为关联辅助而非全局唯一主键，绝不可用作安全令牌。
 
@@ -801,10 +902,16 @@ php-guard 钩住固定列表的内部函数和 `eval()`。以下已知执行汇*
 
 - 白名单优先于黑名单。
 - 仅当规则数达到 200 时才构建哈希表；`*`（任意函数）规则保存在旁路列表中，在哈希查找之后遍历，而不是禁用索引。
-- `request_id` 在 RINIT 中生成为 `<boot16>-<rnd16>-<pid>-<ns>-<计数器>`（boot_id 前缀 + 通过 `getrandom(2)`/`/dev/urandom` 获得的 64 随机位；弱回退混合 pid、栈地址和 `rand()` 并警告一次），并在 RSHUTDOWN 中释放。
+- `request_id` 在请求的第一条被记录事件时惰性生成（不在 RINIT 中），格式为 `<boot16>-<rnd16>-<pid>-<ns>-<计数器>`（boot_id 前缀 + 通过 `getrandom(2)`/`/dev/urandom` 获得的 64 随机位；弱回退混合 pid、栈地址和 `rand()` 并警告一次），并在 RSHUTDOWN 中释放。设置了 `guard.incoming_request_id_header` 时由代理/APM 的值（经严格校验）取代。
+- 请求上下文（`$_SERVER` 值）按被记录的事件惰性解析（`ensure_server_loaded()`）；没有 hook 调用、没有日志行的请求不会触及任何超全局变量或熵源。
+- Hook 分发是 MINIT 时安装的直接 `zif_handler` 替换（`zend_compile_string`/`zend_compile_file` 同样为指针替换）— 不覆盖 `zend_execute_ex`，因此 Zend VM/JIT 优化保持启用。
+- 目录策略在 `RINIT` 中每请求解析一次并存入模块全局（`guard.mode`、`guard.allow_log_file`）；被钩住的调用通过普通全局读取获取 — 没有每次调用的前缀遍历。当 `guard.reload_interval > 0` 时，脚本路径的 `realpath()` 结果按脚本路径缓存（8 个条目），缓存最多每个间隔清空一次，从而将符号链接拓扑变化的滞后限制在该间隔之内。
+- `guard.reload_interval` 同时限制规则/白名单 `mtime` 检查的频率：每个进程保存上次检查的 `CLOCK_MONOTONIC` 时间戳（原子变量；通过 compare-exchange 让一个 ZTS 线程执行检查），每条加载路径 — `MINIT`、自动重新加载和 `guard_reload()` — 都会重新开始计时窗口。文件 mtime 在加载时记录，因此 `MINIT` 之后的第一个 `RINIT` 不再重新读取规则文件。
+- `pcntl_fork()` 以透明方式被挂钩：在子进程中丢弃继承的请求 LOG 缓冲区副本，因此缓冲的 LOG 行永远不会被两个进程各写一次。该挂钩中不进行规则求值，也不记录日志。
+- 可选的 `guard.log_buffer=1`（64 KiB 上限）将 LOG 行按请求缓冲并成批写入；默认每行同步写入，BLOCK/ALLOW/TRUNCATED 始终保持同步。
 - HTTP 头按请求缓存：缓存在请求首次评估 `header`/`user_agent` 条件时惰性构建，在 RSHUTDOWN 中释放；规则不需要头的请求永远不会构建它。
 - 参数和规则中的特殊字符在记录前会被转义（所有 C0 控制字符和 DEL 写作 `\xNN`）。
-- 进程函数调用被匹配两次（原始与 shell 归一化的参数串），且仅在 `block_pattern` 模式下；在 `log`/`block_all` 中归一化副本不被使用，该通道被跳过。两个通道均受 `guard.max_arg_length` 约束。
+- 进程函数调用被匹配两次（原始与 shell 归一化的参数串），且仅在 `block_pattern` 模式下；在 `log`/`block_all` 中归一化副本不被使用，该通道被跳过。两个通道均受 `guard.max_arg_length` 约束。归一化器中的解码步骤仅在命令包含解码器（`base64`/`base32`/`xxd -r`/`openssl … -d`、`rev`，或带有内联代码标志的解释器）时运行，从不执行任何内容，并且有界：每段文本 4 个 token 和 8 个嵌入串，嵌套深度 3，每个数据块 8 KiB 解压输出，每次调用 32 KiB 追加载荷；解码出的文本只会被追加到匹配主题中 — 从不执行或记录。
 - 机密脱敏从不作用于匹配器：规则看到的是原始的字符串化参数，ERE 形态仅为日志副本生成。
 - ZTS 互斥锁保护所有规则表的修改与查找；不加锁读取的标志（`guard_need_headers`、`guard_need_bt_file`、`guard_include_rules_present`、一次性的 `openlog()` 标志）为 C11 原子量。
 - 额外的始终可用互斥锁序列化进程内的日志写入。

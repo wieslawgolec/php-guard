@@ -1,15 +1,22 @@
-# php@PHP_VER@-guard WeCom notifier systemd unit.
+# php@PHP_VER@-guard webhook notifier systemd unit.
 #
 # NOT shipped into /etc/systemd/system by the package and never enabled
 # automatically: install-notifier.sh copies this file (already rendered for
-# PHP @PHP_VER@) to /etc/systemd/system/php@PHP_VER@-guard-notifier.service
+# PHP @PHP_VER@) to /etc/systemd/system/php@PHP_VER@-guard-webhook-notifier.service
 # and leaves it DISABLED.  To activate it after configuring
 # /etc/php-guard/@PHP_VER@/notifier.env:
 #
-#   systemctl enable --now php@PHP_VER@-guard-notifier
+#   systemctl enable --now php@PHP_VER@-guard-webhook-notifier
+#
+# The unit was renamed in 0.0.5-alpha (the notifier now ships to WeCom,
+# Slack, Discord and generic JSON webhooks, so the unit no longer carries
+# the WeCom name; the old php@PHP_VER@-guard-notifier.service of
+# <= 0.0.4-alpha is migrated by install-notifier.sh and by the package
+# postinst — its enabled/running state is carried over to this unit and
+# the old file is removed).
 
 [Unit]
-Description=php@PHP_VER@-guard WeCom Webhook Notifier
+Description=php@PHP_VER@-guard Webhook Notifier
 Documentation=https://github.com/wieslawgolec/php-guard#readme
 After=network.target
 
@@ -20,9 +27,16 @@ Type=simple
 # the sample placeholder (…key=YOUR_…_KEY).  Together with
 # RestartPreventExitStatus=2 below this prevents a start/exit restart loop
 # on an unconfigured system: the problem is reported to the journal once
-# (journalctl -u php@PHP_VER@-guard-notifier) and the unit stays stopped.
+# (journalctl -u php@PHP_VER@-guard-webhook-notifier) and the unit stays
+# stopped.
 EnvironmentFile=-/etc/php-guard/@PHP_VER@/notifier.env
 ExecStart=/usr/bin/python3 /etc/php-guard/@PHP_VER@/guard-notifier.py
+# `systemctl reload` (e.g. from a logrotate postrotate hook) asks the
+# daemon for an immediate re-scan of the PHPGUARD_LOG spec (SIGUSR1):
+# newly created wildcard files are tailed at once, removed ones pruned.
+# Healthy tails are not restarted — `tail -F` follows rotation by name,
+# so no events are lost mid-rotation.
+ExecReload=/bin/kill -USR1 $MAINPID
 Restart=always
 RestartSec=5
 # Exit code 2 = configuration error (notifier not configured / invalid

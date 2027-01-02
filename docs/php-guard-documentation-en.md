@@ -62,7 +62,7 @@ The extension is regularly tested against PHP 8.6 (GA) and 8.7 (git master). The
 - Three main operating modes plus an explicit `none`/`disabled` state.
 - Directory policies via `policy.d/` (INI-style files that override mode and allow-log per path prefix; longest match wins).
 - Extended rule / whitelist syntax with optional `field=pattern` conditions (`file`, `backtrace_file`, `header`, `header.<Name>`, `user_agent`), glob wildcards and quoted values; ANDed; classic two-token rules fully supported.
-- Shell-normalized rule matching for the process functions (`exec`, `system`, `shell_exec`, `passthru`, `proc_open`, `popen`, `pcntl_exec`): rules are also evaluated against a normalized copy of the arguments (quotes stripped, `\x`/octal and `$'…'` ANSI-C escapes decoded, `${IFS}`/`$IFS` expanded to a space, unquoted newlines/tabs folded).
+- Shell-normalized rule matching for the process functions (`exec`, `system`, `shell_exec`, `passthru`, `proc_open`, `popen`, `pcntl_exec`): rules are also evaluated against a normalized copy of the arguments (quotes stripped, `\x`/octal and `$'…'` ANSI-C escapes decoded, `${IFS}`/`$IFS` expanded to a space, unquoted newlines/tabs folded), with path globs expanded against the filesystem and encoded payloads decoded when the command chain contains a decoder — `base64`/`base32`/hex (`xxd -r`), nested layers, gzip/zlib blobs (zlib build), `rev`, and payloads inside `python -c` / `perl -e` / `php -r` one-liners.
 - Bounded array rendering: array arguments render as `[elem1 elem2 …]` (strings/ints inlined, up to 8 elements, nesting depth 1) so `proc_open(['/bin/sh','-c',$cmd])` and `pcntl_exec` argv are visible to rules. String keys render as `key=value`, so env maps like `proc_open($cmd, $spec, $pipes, $cwd, ['LD_PRELOAD' => $path])` are visible to rules (previously the variable name lived in the key and was never matchable).
 - Per-request log line cap (`guard.max_log_lines_per_request`, default 1000); after the cap, one `TRUNCATED` line is emitted and further lines are suppressed for that request.
 - Log file size cap (`guard.max_log_size`, default 104857600 = 100 MiB); writes are skipped with a single warning until the file is rotated.
@@ -72,7 +72,7 @@ The extension is regularly tested against PHP 8.6 (GA) and 8.7 (git master). The
 - Startup warnings when `ffi.enable=true` (`FFI::cdef()` bypasses the hooks), when the `imap` extension is loaded (`imap_open()` is hooked, but its mailbox argument is a known RCE vector — the warning asks for rules or a directory policy to cover it) and when `mailparse` is loaded (part of the `sendmail`/`LD_PRELOAD` surface); plus a notice that `block_pattern` is a best-effort denylist and a warning when `block_pattern` runs with `empty_rules_action=allow` and no usable rules (every hooked call would be allowed).
 - `guard.empty_rules_action` (`allow` / `block` / `log`) controls behaviour when no usable rules are loaded (**default `block`** — fail-closed).
 - Optional separate allow-log file.
-- Automatic rules reload when the rules or whitelist file mtime changes (checked in RINIT).
+- Automatic rules reload when the rules or whitelist file mtime changes (checked in RINIT, or at most once per `guard.reload_interval` seconds per worker when that opt-in throttle is set — then a clean request runs `RINIT` without any guard syscall).
 - Hardened loading for rules, whitelist and policy files: `O_NOFOLLOW`, owner/group checked against `guard.policy_owner` / `guard.policy_group`, refusal of world-writable and non-regular files, 4 MiB size limit. The `guard.policy_dir` **directory itself** gets the same owner/group and world-writable checks (on a shared host a world-writable policy directory would allow files to be swapped while they are being loaded); a missing directory is a silent no-op.
 - Directory policies understand the same `guard.mode` vocabulary as `php.ini` — `log`, `block_all`, `block_pattern`, `none` / `disabled`.
 - Fast path for small rule sets; hash index when ≥ 200 rules. A `*` (any-function) rule no longer disables the index: wildcard rules are kept in a small side list that is walked after the hash lookup.
@@ -144,7 +144,7 @@ sudo apt-get install php8.6-guard
 - Default `whitelist.conf` into `/etc/php-guard/<version>/whitelist.conf` (no active entries — fail-closed)
 - A logrotate snippet into `/etc/logrotate.d/php<version>-guard` (daily, keep 14, compress; edit the `postrotate` hook if you run PHP-FPM)
 - A fail2ban filter into `/etc/fail2ban/filter.d/php<version>-guard.conf` (per-version, like the logrotate snippet; enables banning hosts that produce BLOCK events — see "Syslog channel and fail2ban")
-- The WeCom notifier material under `/usr/share/php-guard/<version>/` (`guard-notifier.py`, a templated `notifier.env.example`, the `php<version>-guard-notifier.service` unit and `install-notifier.sh`) — nothing notifier-related goes into `/etc` and no service is enabled until you run the installer; see [Installing as a systemd service](#installing-as-a-systemd-service-ubuntu-packages)
+- The WeCom notifier material under `/usr/share/php-guard/<version>/` (`guard-notifier.py`, a templated `notifier.env.example`, the `php<version>-guard-webhook-notifier.service` unit and `install-notifier.sh`) — nothing notifier-related goes into `/etc` and no service is enabled until you run the installer; see [Installing as a systemd service](#installing-as-a-systemd-service-ubuntu-packages)
 - postinst enables the module for all SAPIs via `phpenmod`
 - prerm disables it via `phpdismod`
 
@@ -175,6 +175,7 @@ Or use `build.sh` for multi-version builds. Install `guard.so` and enable via `p
 
 - `pthread.h` and a working `pthread_mutex_lock` are **required** (the log-write lock is used on every build, not only under ZTS); `-lpthread` is added only when libc does not provide the symbol itself (glibc ≥ 2.34 does).
 - `sys/random.h` / `sys/syscall.h` are probed: when the `getrandom(2)` path cannot be compiled, configure warns that `request_id` will use `/dev/urandom` instead of failing later.
+- `zlib.h` / `libz` are auto-detected (`--enable-guard-zlib`): when present, the shell normalizer can inflate gzip/zlib payloads (`base64 -d | gunzip`); without them — or with `--disable-guard-zlib` — compressed payloads stay encoded and every other decoder works unchanged (`php -i` shows `Payload inflate`). Like PCRE2, this uses the shared libz PHP itself already links on distro builds.
 
 #### Source layout
 
@@ -219,6 +220,13 @@ guard.error_log_hook=0
 guard.log_request_vars=0
 guard.redact_putenv=1
 guard.log_channel=file
+guard.log_format=text
+guard.include_filter=
+guard.test_rule=
+guard.incoming_request_id_header=
+guard.log_buffer=0
+guard.log_buffer_size=65536
+guard.reload_interval=0
 ```
 
 All settings are `PHP_INI_SYSTEM` (including `guard.mode`). Directory-specific overrides are handled by policy files, not `.user.ini`.
@@ -243,6 +251,13 @@ Default values:
 - `guard.log_request_vars` → `0` (off; `1` captures `$_GET`/`$_POST`/`$_COOKIE` on BLOCK lines)
 - `guard.redact_putenv` → `1` (on; `1` replaces the value of secret-looking `putenv()` arguments with its ERE shape in the log, `0` logs the values verbatim — matching always sees the raw argument)
 - `guard.log_channel` → `file` (`file` / `syslog` / `both`)
+- `guard.log_format` → `text` (the historic pipe/tab format; `json` writes one JSON object per line — see Log Format)
+- `guard.include_filter` → empty (off; a comma-separated list of path prefixes — plus the special `://` entry for "any stream wrapper" — that narrows the `guard.include_hook` visibility hook to interesting includes only, e.g. `/tmp/,/dev/shm,php://,://`)
+- `guard.test_rule` → empty (off; CLI/phpdbg only — the offline rule tester, see below)
+- `guard.incoming_request_id_header` → empty (off; when set to an HTTP header name such as `X-Request-ID`, the header's value becomes the `request_id` of every guard log line of the request — proxy/APM correlation; falls back to the generated id when the header is missing or unsafe)
+- `guard.log_buffer` → `0` (off; every line is written synchronously; `1` buffers LOG lines per request and writes them in one batch — see Log Format)
+- `guard.log_buffer_size` → `65536` (64 KiB; the LOG buffer is flushed immediately when it exceeds this many bytes, `0` disables the cap)
+- `guard.reload_interval` → `0` (the rules/whitelist `mtime` check and the directory-policy path resolution run on every request — the historic behaviour; `N` seconds runs each of them at most once per N seconds per worker, so a request that triggers no hooked function runs `RINIT` without a single guard syscall — see Performance)
 
 `guard.empty_rules_action` controls what happens in `block_pattern` mode when no usable rules are loaded:
 
@@ -279,6 +294,41 @@ The default is now **`block`** (fail-closed). This is the recommended setting fo
 | empty value | `(redacted:empty)` |
 
 Captures longer than 4096 bytes use an open-ended interval (`{4096,}`) because the value may have been truncated by `guard.max_arg_length`. Values with whitespace or unprintable bytes fall back to `[^[:space:]]{N}` / `.{N}`. A key is treated as secret when its lower-cased name contains one of `password`, `passwd`, `pwd`, `pass`, `secret`, `token`, `apikey`, `api_key`, `auth`, `authorization`, `credential`, `private`, `session`, `sessid`, `csrf`, `key`, `jwt`, `preload` (substring match on purpose — `monkey` is redacted too), or is 256 characters or longer. With `guard.redact_putenv=1` the same test is applied to the variable **name** of a `putenv("NAME=VALUE")` argument: `putenv("SECRET=abc123")` is logged as `SECRET=[A-Za-z0-9]{6}` while rules still see `SECRET=abc123`. Set `guard.redact_putenv=0` to log `putenv()` values verbatim.
+
+`guard.log_format` — line format of the file channel. `text` (default) keeps the historic pipe/tab layout byte for byte. `json` writes one JSON object per line with the same fields, typed (`pid` and `line` are numbers; absent request fields are `null`) — made for log shippers (Filebeat/Vector/fluent-bit) and SIEM pipelines that prefer structured records over splitting on `" | "`. The syslog channel is unaffected. The shipped notifier daemon parses both formats.
+
+`guard.include_filter` — opt-in fast prefilter for the `guard.include_hook` visibility hook. Framework applications include hundreds of files per request; with the filter set, every path that does not start with one of the configured prefixes — or, for the special `://` entry, does not contain a stream wrapper marker — skips the indicator scan, the include-rule evaluation and the log write entirely. Example:
+
+```ini
+guard.include_hook=1
+guard.include_filter=/tmp/,/dev/shm,/proc/,php://,data://,://
+```
+
+Entries are path/wrapper prefixes (`/tmp/` matches `/tmp/staging/x.php`; `php://` matches `php://input`); the entry `://` matches any stream wrapper anywhere in the path. Empty (default) keeps the previous behaviour: every included path is checked. The filter only narrows what gets *logged* — it never blocks, and the exec-family hooks are unaffected.
+
+`guard.test_rule` — the offline rule tester, CLI/phpdbg only. When set to `<function> <args>`, guard prints at request startup which loaded rules and whitelist entries match the sample call (raw and shell-normalized) and what each operating mode would do, then forces `guard.mode=none` for the remainder of the request:
+
+```bash
+php -d extension=guard.so \
+     -d guard.rules_file=/etc/php-guard/8.6/rules.conf \
+     -d 'guard.test_rule=exec rm -rf ${IFS}/tmp' -r '1;'
+```
+
+The `-r` payload must be non-empty (`1;` is a no-op statement): PHP 7.0–7.4 exit with status 254 when the `-r` code compiles to a NULL op-array, which an empty string always produces on those versions. `guard.test_rule_file` optionally supplies the file context that rules with a `file=` condition are matched against (the file the call would be made from). The friendlier front-end is `tools/test-rule.php` (see [Repository Contents](../README.md#repository-contents) in the README):
+
+```bash
+php tools/test-rule.php --func=exec --args="c'u'rl http://10.0.0.1/x" \
+    --rules=examples/paranoid-read-only.rules.conf \
+    --file=/var/www/html/index.php
+```
+
+Quote the value (`-d 'guard.test_rule="…"'`) when it contains `|` or `&` — PHP parses unquoted `-d` values as INI expressions. On a web SAPI the setting is refused with a startup warning and completely ignored, so a stray `php.ini` entry can never disable guard on a production pool.
+
+`guard.incoming_request_id_header` — optional proxy/APM correlation. When set to an HTTP header name (e.g. `X-Request-ID`), guard looks the header up in `$_SERVER` (`HTTP_X_REQUEST_ID`) at the moment the first log line of the request is built and uses its value as the `request_id` of every line of the request — so a BLOCK event carries the exact correlation key the reverse proxy, CDN or APM already recorded, and `guard` rows join distributed traces without a lookup table. The value is used verbatim only when it is printable ASCII without whitespace or log-line separators (`|`, tabs, quotes, backslashes) and at most 128 bytes; anything else (missing header, empty, binary, overlong) falls back to the internally generated id. `PHP_INI_SYSTEM`, empty by default.
+
+`guard.log_buffer` — request-scoped LOG line buffering (opt-in, default off; set `1` to enable). LOG lines are appended to a per-request buffer instead of being written one by one; the buffer is flushed (a) once at request shutdown, (b) before every synchronous line — `BLOCK`/`ALLOW`/`TRUNCATED` — so the file stays in chronological order, and (c) when the buffer exceeds `guard.log_buffer_size`. Requests that only LOG pay zero write syscalls while they run, and a long request's LOG rows land as one batch. BLOCK evidence is never buffered — a crash or `kill` cannot lose it. Off by default because the default mode is `log`: audit rows must reach the file the moment the event happens (visible to a `tail -f`) and survive a request that is killed without a shutdown (PHP-FPM's `request_terminate_timeout` sends SIGTERM), so `guard.log_buffer=0` keeps the historic write-per-line behaviour. The syslog channel (BLOCK events only) is unaffected.
+
+`guard.log_buffer_size` — flush cap for the LOG buffer in bytes (default 65536 = 64 KiB): when the buffered bytes exceed this size the buffer is written out immediately. This bounds the memory a single request can pin in a LOG flood, on top of `guard.max_log_lines_per_request`. `0` disables the cap (flush only at request end / before a synchronous line).
 
 ## Directory Policies
 
@@ -409,11 +459,23 @@ This bounded rendering makes `proc_open(['/bin/sh','-c',$cmd])` and `pcntl_exec(
 - single and double quotes are stripped (`c'a't /etc/passwd` → `cat /etc/passwd`);
 - `\x` hex, octal and `$'…'` ANSI-C escape sequences are decoded (`$'ca\x74'` → `cat`);
 - `${IFS}` and bare `$IFS` are expanded to a space (`cat${IFS}/etc/passwd` → `cat /etc/passwd`);
-- unquoted newlines, carriage returns and tabs are folded to spaces.
+- unquoted newlines, carriage returns and tabs are folded to spaces;
+- **wildcard globs in absolute path words are expanded against the filesystem** the way the executing shell would (`/b?n/c?t` → `/bin/cat`), so a rule on the real binary catches the obfuscated invocation; multiple matches expand to the space-joined list in lexical order (shells sort pathname expansion; byte order is used here so the result is deterministic across filesystems and locales), and words whose globs have no match (or exceed the bounded scan) keep their literal form;
+- **encoded payloads are decoded when the command chain contains a decoder**, and the decoded, printable text is appended to the normalized copy, so rules match what the shell will actually execute rather than the ciphertext. The decode pass recognizes the common loader shapes and keeps unwrapping nested layers (up to three deep):
+  - pipe decoders — `base64 -d` (also `openssl enc -d -base64` / `openssl base64 -d`), `base32 -d`, `xxd -r -p` (hex): every token-shaped word of the command is decoded (`echo <b64>|base64 -d|sh`, `echo <hex>|xxd -r -p|sh`); a token whose decoded form is itself a token is decoded again, so `echo <b64 of b64>|base64 -d|base64 -d|sh` yields the innermost payload;
+  - compression — a decoded blob that is not printable text but a gzip/zlib stream (the `base64 -d | gunzip` / `zcat` loader) is inflated, up to 8 KiB per blob, when the build found zlib (`--enable-guard-zlib`, auto-detected; `php -i` shows `Payload inflate => zlib …`). Without zlib the compressed blob stays encoded; bzip2/xz/zstd/lz4 streams cannot be followed on any build;
+  - `rev` — the reversed normalized command is offered as an extra match candidate, because that is the text the next pipe stage receives (`echo '<reversed>'|rev|sh`);
+  - interpreters handed inline code — `python -c`, `perl -e`/`-E`, `php -r`/`-R`, `ruby -e`, `node -e`: the payload is a string literal *inside* the code (`php -r 'eval(base64_decode("…"));'`, `python3 -c "import base64;exec(base64.b64decode('…'))"`), so the raw arguments are scanned for embedded base64/base64url (16+ characters) and hex runs and each is decoded.
+
+  The pass never executes anything and is bounded in every dimension (at most 4 tokens and 8 embedded runs per text, nesting depth 3, 8 KiB inflate output per blob, 32 KiB of appended payload per call). It only ever *adds* match candidates — the raw-argument pass still runs first — and a command without one of these decoders is normalized exactly as before (a base64-shaped word without `base64 -d` is left alone).
+
+Both additions only ever *add* match candidates for the rule engine (fail-safe: more blocking, never less) and run inside the existing single normalization pass — a few microseconds on the cold path of a process-execution call that is already paying `fork`/`execve`.
 
 If either the raw or the normalized form matches a rule, the call is blocked. This closes the classic quoting and `${IFS}` evasions for these functions — but it is still a best-effort heuristic, not a guarantee (see Security Considerations).
 
 The whole stringified argument string (raw and normalized) is bounded by `guard.max_arg_length`.
+
+**Rule matching engine.** Rules compile with PCRE2 (JIT) when the build host has libpcre2-8 — the same library PHP 7.3+ already loads on distro builds, so the JIT matcher usually beats glibc's `regexec()` with no additional library pages. `--disable-guard-pcre2` (or a build host without the header/library) compiles the untouched POSIX ERE path instead; the rule grammar and semantics are identical either way, and `php -i` shows the active engine.
 
 ## Log Format
 
@@ -426,6 +488,14 @@ The whole stringified argument string (raw and normalized) is bounded by `guard.
 In `mode=log` the `rule` field is classified as well: the whitelist and the rules are evaluated for every logged call (nothing is ever blocked), so `rule` records why the call passed — `(whitelist)`, the matched rule pattern (including rules that would block in `block_pattern` mode), or empty when neither the whitelist nor any rule matched.  The WeCom notifier's `LOG_HIT_FILTER` builds on this.
 
 Timestamps are ISO-8601 UTC with millisecond precision (`2026-12-24T15:00:00.123Z`), so guard lines correlate unambiguously with access logs, journald and the notifier, and bursts inside one second remain orderable.
+
+### Buffered LOG writes (guard.log_buffer)
+
+With `guard.log_buffer=1` (opt-in — the default is `0`, every line is written as it happens), LOG lines are **buffered per request** and reach the file in one batch — at request end, when the buffer exceeds `guard.log_buffer_size`, or right before the next synchronous line. `BLOCK`, `ALLOW` and `TRUNCATED` lines are always written synchronously, the moment they are produced, and a flush happens before them so the file stays in chronological order. Operators tailing the log should expect the LOG rows of a long request to appear when the request finishes; fail2ban is unaffected (it matches only `| BLOCK |` lines, which are synchronous) and the notifier tails asynchronously anyway. The request_id, IP/host/URI context and timestamps inside each line are unchanged — only the moment of the `write` moves. The C-side stream revalidation (dev/inode check at most once per second) happens at flush time, so a rotation that occurs during a long request is picked up the same way.
+
+**`pcntl_fork()` and the buffer.** A child created by `pcntl_fork()` in the middle of a request inherits a copy of its parent's memory — including the buffered LOG lines. The extension hooks `pcntl_fork()` for exactly one purpose: in the child (the call returned `0`) the inherited buffer is dropped immediately, so the lines logged before the fork are written once, by the parent, at the parent's shutdown. Both processes then buffer and flush their own post-fork lines normally (each carrying its own `pid`). The hook is transparent for the policy — no rule evaluation, no log line, `pcntl_fork()` is not a blockable sink — and the forked child keeps the parent's `request_id`, since it continues the same request. Without `guard.log_buffer=1` there is nothing to reset and the hook is a plain pass-through.
+
+Why it is off by default: the default mode is `log`, and an audit row is worth most at the moment it is produced — visible to an operator tailing the file, and still on disk when a request dies without a shutdown (a crash, a `kill -9`, or the SIGTERM PHP-FPM sends a worker at `request_terminate_timeout`). Buffered LOG rows of such a request are lost. Turn it on for LOG floods, where trading that for one `fwrite` per request is the right call; `BLOCK` evidence never depends on it.
 
 ### Request-variable capture (BLOCK lines)
 
@@ -444,6 +514,19 @@ Special values in the last field:
 - `action` is one of `BLOCK`, `LOG`, `ALLOW`, `NONE`, or the synthetic `TRUNCATED` (per-request log line cap reached).
 - `rule` can be a synthetic value: `(no_rules)` (empty ruleset in `block_pattern` mode) or `(oversize_args)` (argument capture exceeded `guard.max_arg_length` and the call failed closed).
 - An argument capture truncated by `guard.max_arg_length` ends with the literal marker ` ...[guard:TRUNCATED]`.
+
+### JSON log lines (guard.log_format=json)
+
+`guard.log_format=json` writes the same information as one JSON object per line, for log shippers and SIEM pipelines that prefer structured records:
+
+```json
+{"ts":"2026-12-24T15:00:00.123Z","pid":12345,"request_id":"…","ip":"192.168.1.100","host":"example.com","uri":"/index.php","method":"GET","user_agent":"Mozilla/5.0","func":"exec","args":"ls | grep foo","file":"/var/www/app.php","line":42,"action":"BLOCK","rule":"\\b(rm|curl)\\b","backtrace":"…","request_vars":null,"referer":null}
+```
+
+- Every line carries the **same key set**: `ts`, `pid`, `request_id`, `ip`, `host`, `uri`, `method`, `user_agent`, `func`, `args`, `file`, `line`, `action`, `rule`, `backtrace`, `request_vars`, `referer`.
+- `pid` and `line` are JSON numbers; request fields absent for the SAPI (CLI runs, missing headers) are `null` instead of `-`; `backtrace`/`request_vars` are `null` when nothing was captured and `""` mirrors the text format's empty rule field.
+- Field values are the **raw** values with JSON string escaping (`"`, `\`, controls as `\n`/`\u00XX`); bytes ≥ 0x80 pass through untouched.
+- The line is built in the same single buffer the text format consumes, so the per-event cost is the same; the syslog channel is unaffected; the shipped notifier daemon parses both formats.
 
 ### CLI context
 
@@ -484,15 +567,22 @@ The filter matches `| BLOCK |` lines with the client IP in the `REMOTE_ADDR` fie
 
 ## WeCom Notifier
 
-See `guard-notifier.py` and `notifier.env.example`. The notifier is a separate process that tails the guard log and forwards events to WeCom (WeChat Work) webhooks — do not merge it into the PHP request path.
+See `guard-notifier.py` and `notifier.env.example`. The notifier is a separate process that tails the guard log and forwards events to webhooks — do not merge it into the PHP request path.
+
+**Providers.** Four webhook providers are built in, selected purely by which variables you set: WeCom (WeChat Work) markdown webhooks, Slack incoming webhooks (`{"text": …}`), Discord webhooks (`{"content": …}`) and a generic JSON webhook (`{"text": …}`) for anything that accepts a JSON body (Mattermost, Rocket.Chat, self-built collectors). An event goes to **every** configured destination of its channel, and one BLOCK URL of any provider is required. Existing WeCom-only configurations keep working unchanged. Adding providers adds zero overhead to the PHP request — the notifier tails the log asynchronously.
+
+Both guard log formats are understood: the classic text format and `guard.log_format=json` lines.
 
 Configuration (environment variables, see `notifier.env.example`):
 
 | Variable | Default | Meaning |
 |----------|---------|---------|
-| `WECOM_URL_BLOCK` | — (required) | Webhook for BLOCK events |
-| `WECOM_URL_ALLOW` | empty | Webhook for ALLOW events |
-| `WECOM_URL_LOG` | empty | Webhook for LOG events |
+| `WECOM_URL_BLOCK` | — (see note) | WeCom webhook for BLOCK events; at least one `*_URL_BLOCK` of any provider is required |
+| `WECOM_URL_ALLOW` | empty | WeCom webhook for ALLOW events |
+| `WECOM_URL_LOG` | empty | WeCom webhook for LOG events |
+| `SLACK_URL_BLOCK/ALLOW/LOG` | empty | Slack destinations for the three channels |
+| `DISCORD_URL_BLOCK/ALLOW/LOG` | empty | Discord destinations for the three channels |
+| `WEBHOOK_URL_BLOCK/ALLOW/LOG` | empty | Generic JSON webhook destinations for the three channels |
 | `PHPGUARD_LOG` | `/var/log/php<version>-guard.log` | Guard log(s) to tail: a single path, a comma-separated list of paths, and/or shell wildcards — e.g. `/var/log/php8.6-guard.log,/home/*/guard-cli.log`. This covers CLI PHP runs by normal users, whose guard log is not the global file the FPM pool writes to. Literal paths are followed even before they exist (`tail -F` waits); wildcard entries are re-scanned every 30 s, so log files created after startup are picked up automatically. The shipped sample config is templated with the package's PHP version |
 | `MIN_ACTION` | `BLOCK` | Minimum action level to forward (`LOG` < `ALLOW` < `BLOCK`) |
 | `ALLOW_FUNC_FILTER` | empty | Comma list: only these functions produce ALLOW notices |
@@ -500,8 +590,8 @@ Configuration (environment variables, see `notifier.env.example`):
 | `BLOCK_FUNC_FILTER` | empty | Same rules as `LOG_FUNC_FILTER`, for BLOCK notices |
 | `LOG_HIT_FILTER` | empty | Comma list of hit types for LOG notices: `whitelist` (matched whitelist.conf), `blacklist` (matched a rules.conf rule or a blocking policy such as `(block_all)`/`(no_rules)`), `none` (no rule involved).  Invalid entries are ignored; empty or fully invalid = all hits |
 | `DEDUP_WINDOW` / `BATCH_WINDOW` / `BATCH_MAX` | `300` / `15` / `30` | Dedup window (s), batch window (s), max events per batch |
-| `RATE_LIMIT_PER_MIN` | `18` | Max messages per minute; WeCom errcode `45009` additionally sleeps 60 s |
-| `MAX_CONTENT` | `3800` | Max message size (bytes) |
+| `RATE_LIMIT_PER_MIN` | `18` | Max messages per minute; WeCom errcode `45009` and Slack/Discord HTTP `429` additionally sleep (capped at 60 s) |
+| `MAX_CONTENT` | `3800` | Max message size (bytes); Slack/Discord messages are further capped by their APIs (3000 / 2000 bytes) |
 | `NOTIFIER_SOURCE_LABEL` | empty | Hardcoded `src: …` origin label; when empty it is resolved automatically (hostname → FQDN → `HTTP_HOST` → `REMOTE_ADDR`) |
 | `NOTIFIER_LANG` | `en` | Message language for the notifier's own output (`--check`/`--test`, error messages) and the static labels inside WeCom notices: `en` (default), `zh` (中文), `pl` (polski). Overridden by the `--lang` CLI flag. Event data (function names, URLs, rules, actions) is never translated |
 | `NOTIFIER_EXFIL_GUARD` | `1` | Exfil guard on: redact secret-looking values (`password=`, `token=`, `api_key=`, … → `***`) and strip URI query strings. Values the extension already redacted to an ERE shape (`password=[a-z0-9]{7}`) are forwarded as they are — re-masking them would destroy the rule-authoring hint |
@@ -509,7 +599,7 @@ Configuration (environment variables, see `notifier.env.example`):
 | `NOTIFIER_INCLUDE_BACKTRACE` | `0` | Include `bt:` in notices |
 | `NOTIFIER_INCLUDE_URI_QUERY` | `0` | Include the URI query string (redacted) |
 | `NOTIFIER_ARG_MAX` / `NOTIFIER_BT_MAX` | `80` / `160` | Max length of the args/backtrace fields in notices |
-| `NOTIFIER_ALLOWED_WEBHOOK_HOSTS` | `qyapi.weixin.qq.com` | Webhook host allowlist |
+| `NOTIFIER_ALLOWED_WEBHOOK_HOSTS` | `qyapi.weixin.qq.com,hooks.slack.com,discord.com,discordapp.com` | Webhook host allowlist (exhaustive when set; add your own hosts for generic JSON webhooks) |
 
 Hardening built into the notifier:
 
@@ -531,7 +621,7 @@ service is enabled or started. The package ships the raw material under
 |------|---------|
 | `guard-notifier.py` | the notifier script (installed into `/etc/php-guard/<version>/` on opt-in) |
 | `notifier.env.example` | sample configuration (installed as `notifier.env` on opt-in; `@PHP_VER@` placeholders are substituted at package build time) |
-| `php<version>-guard-notifier.service` | the systemd unit, rendered for this PHP version |
+| `php<version>-guard-webhook-notifier.service` | the systemd unit, rendered for this PHP version |
 | `install-notifier.sh` | the installer/remover |
 
 To install the notifier **after** the package is installed (example for PHP 8.6):
@@ -544,15 +634,15 @@ On success it installs:
 
 - `/etc/php-guard/8.6/guard-notifier.py` — the notifier script (mode 0755);
 - `/etc/php-guard/8.6/notifier.env` — the configuration, copied from the sample on first install only (mode 0600 — it holds your webhook keys; re-running the installer never overwrites it);
-- `/etc/systemd/system/php8.6-guard-notifier.service` — the unit (`/etc/systemd/system` because it is a locally administered unit, unlike `php8.6-fpm.service` which lives in `/usr/lib/systemd/system`) — **installed disabled**; nothing is enabled or started automatically.
+- `/etc/systemd/system/php8.6-guard-webhook-notifier.service` — the unit (`/etc/systemd/system` because it is a locally administered unit, unlike `php8.6-fpm.service` which lives in `/usr/lib/systemd/system`) — **installed disabled**; nothing is enabled or started automatically.
 
-The installer then prints the information and the commands for the next steps: edit the configuration, send a test message, and `systemctl enable --now php8.6-guard-notifier`.
+The installer then prints the information and the commands for the next steps: edit the configuration, send a test message, and `systemctl enable --now php8.6-guard-webhook-notifier`.
 
 The unit content:
 
 ```ini
 [Unit]
-Description=php8.6-guard WeCom Webhook Notifier
+Description=php8.6-guard Webhook Notifier
 Documentation=https://github.com/wieslawgolec/php-guard#readme
 After=network.target
 
@@ -560,6 +650,7 @@ After=network.target
 Type=simple
 EnvironmentFile=-/etc/php-guard/8.6/notifier.env
 ExecStart=/usr/bin/python3 /etc/php-guard/8.6/guard-notifier.py
+ExecReload=/bin/kill -USR1 $MAINPID
 Restart=always
 RestartSec=5
 RestartPreventExitStatus=2
@@ -594,8 +685,8 @@ A webhook URL still containing the sample placeholder (`…key=YOUR_…_KEY`) co
 The service checks its configuration before doing anything: a missing, empty or still-placeholder `WECOM_URL_BLOCK`, or any invalid webhook URL (non-`https`, credentials, host outside `NOTIFIER_ALLOWED_WEBHOOK_HOSTS`), makes the notifier print the problem to stderr (→ the journal) and exit with code **2**. The unit sets `RestartPreventExitStatus=2`, which stops `Restart=always` for that exit code — so starting the service before it is configured reports the problem once and stays stopped instead of restart-looping every 5 seconds:
 
 ```bash
-sudo systemctl start php8.6-guard-notifier
-journalctl -u php8.6-guard-notifier     # shows exactly what to fix
+sudo systemctl start php8.6-guard-webhook-notifier
+journalctl -u php8.6-guard-webhook-notifier     # shows exactly what to fix
 ```
 
 Once the configuration is fixed (`--check` passes, `--test` succeeds), `systemctl start` (or `enable --now`) runs the daemon normally. Any other exit (crash, `SIGKILL`, …) still restarts after `RestartSec=5` as before.
@@ -603,12 +694,12 @@ Once the configuration is fixed (`--check` passes, `--test` succeeds), `systemct
 #### Managing the service
 
 ```bash
-sudo systemctl start    php8.6-guard-notifier
-sudo systemctl stop     php8.6-guard-notifier
-sudo systemctl restart  php8.6-guard-notifier
-sudo systemctl status   php8.6-guard-notifier
-sudo systemctl enable   php8.6-guard-notifier    # start at boot
-sudo systemctl disable  php8.6-guard-notifier    # do not start at boot
+sudo systemctl start    php8.6-guard-webhook-notifier
+sudo systemctl stop     php8.6-guard-webhook-notifier
+sudo systemctl restart  php8.6-guard-webhook-notifier
+sudo systemctl status   php8.6-guard-webhook-notifier
+sudo systemctl enable   php8.6-guard-webhook-notifier    # start at boot
+sudo systemctl disable  php8.6-guard-webhook-notifier    # do not start at boot
 ```
 
 #### Upgrades and removal
@@ -647,6 +738,10 @@ The primary script itself is compiled through the same hook: with `guard.include
 `max_log_lines_per_request` and `max_log_size` add an integer compare and one `fstat()` per log write. Negligible on local filesystems.
 
 The log stream is cached per path (opened once, `flock` + `fflush` per line) instead of open/`fstat`/close per line: ~2–3 syscalls saved per logged call, which matters exactly in the flood scenario the caps defend against. Rotation is picked up automatically within ~1 s: `create`-style (new inode) reopens the stream, `copytruncate` resumes on the per-write size check. Lines written between a rename and the next revalidation land in the already-rotated file (data preserved, in the old file).
+
+LOG writes can be batched: with `guard.log_buffer=1` (opt-in, default `0`) a LOG line is appended to a request-scoped buffer — no mutex, no `flock`, no `fflush` per event — and the buffer is written with a single `fwrite` at request end, before the next synchronous (BLOCK/ALLOW) line, or when the 64 KiB cap (`guard.log_buffer_size`) is reached. BLOCK/ALLOW lines keep the synchronous path (lock + `flock` + `fflush`) exactly as before, and the default `guard.log_buffer=0` keeps the per-line writes. In `mode=log` under a flood this removes most of the per-event syscall cost while keeping the file in chronological order.
+
+**Per-request startup cost (`RINIT`).** A request that triggers no hooked function does no work in guard except two filesystem checks: the `stat()` of the rules and whitelist files that detects a rules change (two syscalls), and — when `guard.policy_dir` is configured — the `realpath()` of the script path for the directory-policy lookup (a handful of `readlink()` calls, one per path component). `guard.reload_interval=N` removes both from the hot path: each worker performs the `mtime` check and re-resolves the policy paths at most once every N seconds, so every other request runs an `RINIT` without a single guard syscall (measured with `strace` on a worker serving 20 requests: 20 `stat()` + 20 `realpath()` with the default, 1 of each with `reload_interval=60`). The trade-off is latency — a rules change becomes active within N seconds instead of at the next request, and a change in a script path's symlink topology is seen within N seconds — so pick N in the 1–5 s range for a busy pool and leave it at `0` when rules are changed rarely and must apply immediately. `guard_reload()` is never delayed by the interval.
 
 ## Security Considerations
 
@@ -707,6 +802,8 @@ The extension does not rotate `guard.log_file` or `guard.allow_log_file`. Place 
 The log stream is held open across requests and re-validated against the log path's identity (dev/inode) at most once per second, so `logrotate` with `create` is detected within ~1 s and `copytruncate` immediately. A `postrotate` reload is therefore no longer required for correctness — only for reopening after external permission changes.
 
 The Ubuntu package ships an example `/etc/logrotate.d/php<version>-guard` snippet (daily, keep 14, compress, `delaycompress`); uncomment its `postrotate` reload hook if you run PHP-FPM.
+
+The notifier daemon follows rotation on its own: each `PHPGUARD_LOG` entry is tailed with `tail -F`, which re-opens the path by name after a rename/create, so no events are lost mid-rotation. `kill -USR1` (or `systemctl reload php<version>-guard-webhook-notifier` — the unit ships an `ExecReload` for exactly this) asks the daemon for an **immediate re-scan** of the log spec instead of waiting up to 30 s for a wildcard-created file; healthy tails are not restarted, so nothing is re-read or duplicated.
 
 `guard.max_log_size` stops writes when the file exceeds the configured size — this is a safety valve, not a substitute for rotation. Once the threshold is crossed, the extension skips further writes to that path until the file is rotated or truncated.
 
@@ -776,6 +873,8 @@ If `regcomp()` fails on a rule line, a warning is emitted and the rule is ignore
 
 Rules and whitelist are reloaded in `RINIT` when the file `mtime` changes. There is a window between writing the file and the next request's `RINIT` where the new rules are not yet active. There is also a race: `mtime` resolution is coarse on some filesystems (1 s), so a fast modify-modify cycle can be missed. Directory policies are loaded only at `MINIT` — changes require an FPM reload.
 
+With `guard.reload_interval=N` the first window grows to at most N seconds per worker (the `mtime` check itself is skipped between intervals); the second race is unchanged, and `guard_reload()` remains immediate. The mtime of both files is recorded when they are loaded, so the first request after a worker start does not re-load a rules file it has just read (rule warnings are printed once at startup, not once per phase).
+
 ### `assert()` is legacy
 
 `assert()` is hooked for historical reasons. On PHP 7.2+ it does not evaluate string arguments as code by default (`zend.assertions` controls compilation, and string evaluation was removed in PHP 7.2). The hook is harmless but provides no protection on modern PHP. Do not rely on it.
@@ -786,7 +885,9 @@ Backtrace is limited to 5 frames and ignores arguments. It is intended for ident
 
 ### `request_id` uniqueness
 
-`request_id` is generated in RINIT as `<boot16>-<rnd16>-<pid>-<nanoseconds>-<counter>`: the first 16 hex chars of `/proc/sys/kernel/random/boot_id` (unique per host-boot), 64 fresh random bits from `getrandom(2)` (falling back to `/dev/urandom`), the pid, a nanosecond timestamp and a per-process counter. The boot segment guarantees uniqueness between hosts and boots even on the degraded fallback (the same pid in the same second on two hosts would otherwise collide).
+`request_id` is generated **lazily, on the first logged event of a request** (not in `RINIT`) — a request that never triggers a hooked function never pays for the entropy draw, the clock read or the formatting. With `guard.incoming_request_id_header` set and the header present, the proxy-supplied value replaces the generated id (validated to printable ASCII without log-line separators, at most 128 bytes, so a client cannot forge or split guard lines); otherwise the format below is used.
+
+The generated id is `<boot16>-<rnd16>-<pid>-<nanoseconds>-<counter>`: the first 16 hex chars of `/proc/sys/kernel/random/boot_id` (unique per host-boot), 64 fresh random bits from `getrandom(2)` (falling back to `/dev/urandom`), the pid, a nanosecond timestamp and a per-process counter. The boot segment guarantees uniqueness between hosts and boots even on the degraded fallback (the same pid in the same second on two hosts would otherwise collide).
 
 The fallback is only reachable when both `getrandom(2)` and `/dev/urandom` fail — effectively a broken host. In that case the random segment mixes the time, the pid, a stack address (ASLR-randomised) and `rand()` instead of the previous `time() ^ rand()` (whose `rand()` is seeded with a constant on glibc and trivially guessable), and the extension emits a one-shot `E_WARNING` ("request_id entropy degraded … falling back to weak sources") so the degraded process is visible. The fallback is still not cryptographic: on that path treat `request_id` as a correlation aid, not a globally unique primary key, and never as a security token.
 
@@ -809,10 +910,16 @@ The primary script itself is compiled through the same hook: with `guard.include
 
 - Whitelist takes precedence over blacklist.
 - Hash table is built only when the rule count reaches 200; `*` (any-function) rules are kept in a side list walked after the hash lookup instead of disabling the index.
-- `request_id` is generated in RINIT as `<boot16>-<rnd16>-<pid>-<ns>-<counter>` (boot_id prefix + 64 random bits via `getrandom(2)`/`/dev/urandom`; the weak fallback mixes pid, a stack address and `rand()` and warns once) and released in RSHUTDOWN.
+- `request_id` is generated lazily on the first logged event (not in RINIT) as `<boot16>-<rnd16>-<pid>-<ns>-<counter>` (boot_id prefix + 64 random bits via `getrandom(2)`/`/dev/urandom`; the weak fallback mixes pid, a stack address and `rand()` and warns once) and released in RSHUTDOWN. A configured `guard.incoming_request_id_header` replaces it with the proxy/APM value (strictly validated).
+- Request context (`$_SERVER` values) is resolved lazily per logged event (`ensure_server_loaded()`); a request with no hooked calls and no log lines touches no superglobal and no entropy source.
+- Hook dispatch is a direct `zif_handler` replacement installed at MINIT (`zend_compile_string`/`zend_compile_file` are pointer-swapped too) — no `zend_execute_ex` override, so the Zend VM/JIT optimizations stay enabled.
+- Directory policies resolve once per request in `RINIT` into module globals (`guard.mode`, `guard.allow_log_file`); hooked calls read them via plain global reads — there is no per-call prefix traversal. With `guard.reload_interval > 0` the `realpath()` of the script path is cached per script path (8 entries) and the cache is dropped at most once per interval, which bounds the staleness of a symlink-topology change to the interval.
+- `guard.reload_interval` also throttles the rules/whitelist `mtime` check: a `CLOCK_MONOTONIC` timestamp of the last check is kept per process (an atomic; a compare-exchange lets one ZTS thread run the check), and every load path — `MINIT`, the auto-reload and `guard_reload()` — restarts the window. The file mtimes are recorded at load time, so the first `RINIT` after `MINIT` no longer re-reads the rules file.
+- `pcntl_fork()` is hooked transparently: in the child the inherited copy of the request's LOG buffer is discarded, so buffered LOG lines are never written by two processes. No rule evaluation or logging happens in that hook.
+- LOG lines can be buffered per request (`guard.log_buffer=1`, opt-in; 64 KiB cap) and written in one batch; by default every line is written synchronously, and BLOCK/ALLOW/TRUNCATED always stay synchronous.
 - HTTP headers are cached per request: the cache is built lazily on the first `header`/`user_agent` condition evaluation of a request and freed in RSHUTDOWN; requests whose rules need no headers never build it.
 - All special characters in arguments and rules are escaped before logging (every C0 control and DEL as `\xNN`).
-- Process-function calls are matched twice (raw and shell-normalized argument string) in `block_pattern` mode only; in `log`/`block_all` the normalized copy is never used and the pass is skipped. Both passes are bounded by `guard.max_arg_length`.
+- Process-function calls are matched twice (raw and shell-normalized argument string) in `block_pattern` mode only; in `log`/`block_all` the normalized copy is never used and the pass is skipped. Both passes are bounded by `guard.max_arg_length`. The decode step inside the normalizer runs only when the command contains a decoder (`base64`/`base32`/`xxd -r`/`openssl … -d`, `rev`, or an interpreter with an inline-code flag), never executes anything, and is bounded: 4 tokens and 8 embedded runs per text, nesting depth 3, 8 KiB of inflate output per blob, 32 KiB of appended payload per call; decoded text is only ever appended to the match subject, never executed or logged.
 - Secret redaction never feeds the matcher: rules see the raw stringified arguments, the ERE shape is produced only for the log copy.
 - ZTS mutex protects all rule-table mutations and lookups; the flags read without the mutex (`guard_need_headers`, `guard_need_bt_file`, `guard_include_rules_present`, the one-shot `openlog()` flag) are C11 atomics.
 - An additional always-available mutex serializes log writes within a process.

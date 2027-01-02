@@ -38,4 +38,9 @@ void guard_write_log(
 /* Close the cached log streams (MSHUTDOWN). */
 void guard_log_close_caches(void);
 
+/* Discard the request-scoped LOG buffer without writing it — called in a
+ * pcntl_fork() child, whose copy of the parent's buffered lines must not
+ * be flushed a second time. */
+void guard_log_buffer_reset(void);
+
 #endif /* GUARD_LOG_H */

@@ -12,6 +12,10 @@
 // buffered scenario runs in a child PHP process that pauses mid-request on
 // a marker file until the parent has inspected the log, then finishes.
 //
+// Section 6 covers the pcntl_fork() interaction: a child forked mid-request
+// inherits a copy of the parent's buffer and must drop it, so the pre-fork
+// LOG rows are written once (by the parent), not once per process.
+//
 // The parent must be run WITHOUT -d guard.log_buffer (it verifies the
 // default), e.g.:
 //   php -d extension=guard.so -d guard.mode=log -d guard.rules_file= \
@@ -287,6 +291,44 @@ if (!function_exists('json_decode')) {
           strpos($objs[1]['args'], 'buf-json-two') !== false);
     check('json: every line carries the identical key set',
           count($keys) === 2 && $keys[0] === $keys[1] && count(explode(',', $keys[0])) === 17);
+}
+
+/* ------------------------------------------------------------------ */
+/* 6. pcntl_fork() mid-request: the child must not flush a second copy  */
+/*    of the parent's buffered LOG lines.                               */
+/* ------------------------------------------------------------------ */
+if (!extension_loaded('pcntl')) {
+    echo "SKIP: pcntl_fork scenario needs ext/pcntl\n";
+} else {
+    $log_f = $root . '/f.log';
+    $fork_script = $root . '/fork.php';
+    file_put_contents($fork_script,
+        "<?php\n" .
+        "exec('true buf-prefork');                 /* LOG: buffered            */\n" .
+        "\$pid = pcntl_fork();\n" .
+        "if (\$pid === 0) {\n" .
+        "    exec('true buf-child');              /* child: starts empty      */\n" .
+        "    exit(0);\n" .
+        "}\n" .
+        "exec('true buf-parent-after');            /* parent keeps its buffer  */\n" .
+        "pcntl_waitpid(\$pid, \$status);\n" .
+        "echo 'FORK-OK', \"\\n\";\n");
+    $proc = spawn_child($php_bin, $ext_path,
+        array_merge($base_ini, array(
+            'guard.mode'       => 'log',
+            'guard.log_file'   => $log_f,
+            'guard.log_buffer' => '1',
+        )),
+        array('BUF_LOG' => $log_f),
+        $fork_script, 'f');
+    $res_f = finish_child($proc, 'f');
+    if ($res_f[0] !== 0 || strpos($res_f[1], 'FORK-OK') === false) { report_child('f', $res_f); }
+    $end = (string)@file_get_contents($log_f);
+    check('fork: the child finished cleanly', $res_f[0] === 0 && strpos($res_f[1], 'FORK-OK') !== false);
+    check('fork: LOG lines buffered before the fork are written exactly once (not once per process)',
+          lines_with($end, 'buf-prefork') === 1);
+    check('fork: parent and child each log their own post-fork line once',
+          lines_with($end, 'buf-parent-after') === 1 && lines_with($end, 'buf-child') === 1);
 }
 
 /* ------------------------------------------------------------------ */

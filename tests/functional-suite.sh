@@ -200,6 +200,20 @@ run_with_gdb "Reload behaviour" \
       tests/test_reload.php
 RC_RL=$?
 
+# ---- guard.reload_interval: throttled mtime check (php -S, ~8 s) ----
+# The parent runs in mode=log (it only locates guard.so and checks the
+# default); every scenario drives a built-in-server child in
+# block_pattern so several requests share one process: with an interval
+# the change is seen only after it elapses, with the default it is seen
+# by the next request, and guard_reload() is never delayed.
+run_with_gdb "Reload interval" \
+  php $EXT -d guard.mode=log \
+      -d guard.rules_file= \
+      -d 'guard.policy_dir=' \
+      -d guard.log_file=/tmp/php-guard-reload-interval.log \
+      tests/test_reload_interval.php
+RC_RLI=$?
+
 # ---- NONE mode ----
 run_with_gdb "NONE mode" \
   php $EXT -d guard.mode=none \
@@ -651,7 +665,7 @@ RC_TESTER=0
 [ "$RC_TESTER1" -eq 0 ] && [ "$RC_TESTER2" -eq 0 ] && [ "$RC_WRAP" -eq 0 ] && \
 [ "$RC_EXAMPLES" -eq 0 ] || RC_TESTER=1
 
-echo "=== Result: SMOKE=$RC_SMOKE LOG=$RC_LOG LOGHIT=$RC_LOGHIT BA=$RC_BA BP=$RC_BP EMPTY=$RC_EMPTY RL=$RC_RL NONE=$RC_NONE DIS=$RC_DIS POL=$RC_POL SYM=$RC_SYM ESC=$RC_ESC DEF=$RC_DEF OWNM=$RC_OWNM OWNW=$RC_OWNW ALLOW=$RC_ALLOW BYPASS=$RC_BYPASS FIELDS=$RC_FIELDS MRESET=$RC_MRESET PENV=$RC_PENV MAIL=$RC_MAIL IMAP=$RC_IMAP INC=$RC_INC ALOG=$RC_ALOG BTLOG=$RC_BTLOG RVARS=$RC_RVARS PTV=$RC_PTV PTV0=$RC_PTV0 ROT=$RC_ROT RID=$RC_RID LOGBUF=$RC_LOGBUF SYSLOG=$RC_SYSLOG JSON=$RC_JSON INCF=$RC_INCF NORM=$RC_NORM TESTER=$RC_TESTER ==="
+echo "=== Result: SMOKE=$RC_SMOKE LOG=$RC_LOG LOGHIT=$RC_LOGHIT BA=$RC_BA BP=$RC_BP EMPTY=$RC_EMPTY RL=$RC_RL RLI=$RC_RLI NONE=$RC_NONE DIS=$RC_DIS POL=$RC_POL SYM=$RC_SYM ESC=$RC_ESC DEF=$RC_DEF OWNM=$RC_OWNM OWNW=$RC_OWNW ALLOW=$RC_ALLOW BYPASS=$RC_BYPASS FIELDS=$RC_FIELDS MRESET=$RC_MRESET PENV=$RC_PENV MAIL=$RC_MAIL IMAP=$RC_IMAP INC=$RC_INC ALOG=$RC_ALOG BTLOG=$RC_BTLOG RVARS=$RC_RVARS PTV=$RC_PTV PTV0=$RC_PTV0 ROT=$RC_ROT RID=$RC_RID LOGBUF=$RC_LOGBUF SYSLOG=$RC_SYSLOG JSON=$RC_JSON INCF=$RC_INCF NORM=$RC_NORM TESTER=$RC_TESTER ==="
 
 [ "$RC_SMOKE"  -eq 0 ] && \
 [ $RC_LOG   -eq 0 ] && \
@@ -660,6 +674,7 @@ echo "=== Result: SMOKE=$RC_SMOKE LOG=$RC_LOG LOGHIT=$RC_LOGHIT BA=$RC_BA BP=$RC
 [ $RC_BP    -eq 0 ] && \
 [ $RC_EMPTY -eq 0 ] && \
 [ $RC_RL    -eq 0 ] && \
+[ $RC_RLI   -eq 0 ] && \
 [ $RC_NONE  -eq 0 ] && \
 [ $RC_DIS   -eq 0 ] && \
 [ $RC_POL   -eq 0 ] && \

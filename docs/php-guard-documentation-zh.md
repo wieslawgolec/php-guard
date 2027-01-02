@@ -62,7 +62,7 @@ php-guard 拦截以下内部函数：
 - 三种主要运行模式外加显式 `none`/`disabled` 状态。
 - 通过 `policy.d/` 实现目录策略（INI 风格文件按路径前缀覆盖模式和 allow-log；最长匹配优先）。
 - 扩展的规则/白名单语法：可选 `field=pattern` 条件（`file`、`backtrace_file`、`header`、`header.<Name>`、`user_agent`），支持 glob 通配符和引号包裹的值；条件之间为 AND；经典两字段规则完全兼容。
-- **Shell 归一化匹配**：对进程执行类函数（`exec`、`system`、`shell_exec`、`passthru`、`proc_open`、`popen`、`pcntl_exec`），规则同时针对归一化后的参数副本求值（剥离引号、解码 `\x`/八进制及 `$'…'` ANSI-C 转义、将 `${IFS}`/`$IFS` 展开为空格、折叠未引用的换行/制表符）。
+- **Shell 归一化匹配**：对进程执行类函数（`exec`、`system`、`shell_exec`、`passthru`、`proc_open`、`popen`、`pcntl_exec`），规则同时针对归一化后的参数副本求值（剥离引号、解码 `\x`/八进制及 `$'…'` ANSI-C 转义、将 `${IFS}`/`$IFS` 展开为空格、折叠未引用的换行/制表符），并在命令链包含解码器时解码编码的载荷 — `base64`/`base32`/十六进制（`xxd -r`）、嵌套层、gzip/zlib 数据块（zlib 构建）、`rev`，以及 `python -c` / `perl -e` / `php -r` 单行代码中的载荷。
 - **有界数组渲染**：数组参数渲染为 `[elem1 elem2 …]`（内联字符串/整数，最多 8 个元素，嵌套深度 1），使 `proc_open(['/bin/sh','-c',$cmd])` 和 `pcntl_exec` 的 argv 对规则可见。字符串键渲染为 `key=value`，因此诸如 `proc_open($cmd, $spec, $pipes, $cwd, ['LD_PRELOAD' => $path])` 的环境变量映射对规则可见（此前变量名位于键中，永远无法被匹配）。
 - 每请求日志行数上限（`guard.max_log_lines_per_request`，默认 1000）；达到上限后发出一个 `TRUNCATED` 行，后续行被抑制。
 - 日志文件大小上限（`guard.max_log_size`，默认 104857600 = 100 MiB）；超过上限后跳过写入并发出一次警告，直到文件被轮转。
@@ -72,7 +72,7 @@ php-guard 拦截以下内部函数：
 - 启动警告：当 `ffi.enable=true`（`FFI::cdef()` 可绕过钩子）、加载了 `imap` 扩展（`imap_open()` 已被钩住，但其 mailbox 参数是已知的 RCE 向量 — 警告要求用规则或目录策略覆盖它）、加载了 `mailparse`（属于 `sendmail`/`LD_PRELOAD` 攻击面）时；另有一条提示指出 `block_pattern` 是尽力而为的拒绝列表，以及当 `block_pattern` 在 `empty_rules_action=allow` 且无可用规则下运行时的警告（此时所有被钩住的调用都会被放行）。
 - `guard.empty_rules_action`（`allow` / `block` / `log`）控制无可用规则时的行为（**默认 `block`** — fail-closed）。
 - 可选的独立允许日志文件。
-- 规则文件 mtime 变化时自动重新加载（在 RINIT 中检查）。
+- 规则文件 mtime 变化时自动重新加载（在 RINIT 中检查；若设置了可选的 `guard.reload_interval` 节流，则每个 worker 最多每该秒数检查一次 — 此时干净请求的 `RINIT` 不产生任何 guard 系统调用）。
 - 规则、白名单与策略文件的加固加载：`O_NOFOLLOW`、按 `guard.policy_owner` / `guard.policy_group` 校验属主/属组、拒绝全局可写及非普通文件、4 MiB 大小上限。`guard.policy_dir` **目录本身**也接受相同的属主/属组与全局可写检查（在共享主机上，全局可写的策略目录会允许在加载过程中替换文件）；目录缺失时静默跳过。
 - 目录策略理解与 `php.ini` 相同的 `guard.mode` 词汇 — `log`、`block_all`、`block_pattern`、`none` / `disabled`。
 - 小规则集快速路径；≥ 200 条规则时使用哈希索引。单条 `*`（任意函数）规则不再禁用索引：通配规则保存在一个小型的旁路列表中，在哈希查找之后遍历。
@@ -172,6 +172,7 @@ sudo make install
 
 - **必须有** `pthread.h` 和可用的 `pthread_mutex_lock`（日志写入锁在所有构建中都使用，不限于 ZTS）；仅当 libc 自身不提供该符号时才添加 `-lpthread`（glibc ≥ 2.34 自带）。
 - 探测 `sys/random.h` / `sys/syscall.h`：当 `getrandom(2)` 路径无法编译时，configure 会警告 `request_id` 将改用 `/dev/urandom`，而不是等到稍后才失败。
+- 自动检测 `zlib.h` / `libz`（`--enable-guard-zlib`）：存在时，shell 归一化器可以解压 gzip/zlib 载荷（`base64 -d | gunzip`）；不存在时 — 或使用 `--disable-guard-zlib` — 压缩载荷保持编码状态，其余所有解码器不受影响（`php -i` 显示 `Payload inflate`）。与 PCRE2 一样，它使用的是 PHP 自身在发行版构建中已经链接的共享 libz。
 
 #### 源码结构
 
@@ -222,6 +223,7 @@ guard.test_rule=
 guard.incoming_request_id_header=
 guard.log_buffer=0
 guard.log_buffer_size=65536
+guard.reload_interval=0
 ```
 
 所有设置为 `PHP_INI_SYSTEM`。目录级覆盖通过策略文件实现。
@@ -252,6 +254,7 @@ guard.log_buffer_size=65536
 - `guard.incoming_request_id_header` → 空（关闭；设置为 HTTP 头名称（如 `X-Request-ID`）时，该头的值成为本请求每条 guard 日志行的 `request_id` — 与代理/APM 关联；头缺失或不安全时回退到内部生成的 id）
 - `guard.log_buffer` → `0`（关闭；每行同步写入；`1` 开启后 LOG 行按请求缓冲并一次性批量写入 — 见日志格式）
 - `guard.log_buffer_size` → `65536`（64 KiB；LOG 缓冲超过该字节数时立即写出，`0` 禁用上限）
+- `guard.reload_interval` → `0`（每次请求都执行规则/白名单文件的 `mtime` 检查以及目录策略的脚本路径解析 — 历史行为；设为 `N` 秒后，每个 worker 对这两项最多每 N 秒执行一次，因此未触发任何被钩住函数的请求在 `RINIT` 中不会产生任何 guard 系统调用 — 见性能）
 
 `guard.empty_rules_action` 控制 `block_pattern` 模式下无可用规则时的行为（**默认 `block`** — fail-closed）：
 
@@ -453,7 +456,13 @@ imap_open  \{
 - 将 `${IFS}` 和裸 `$IFS` 展开为空格（`cat${IFS}/etc/passwd` → `cat /etc/passwd`）；
 - 折叠未引用的换行、回车和制表符为空格；
 - **对绝对路径词中的通配符 glob 按文件系统展开**，与执行 shell 的行为一致（`/b?n/c?t` → `/bin/cat`），因此针对真实二进制的规则能捕获混淆后的调用；多个匹配结果按词法顺序展开为以空格连接的列表（shell 会排序路径名展开；这里使用字节序，因此结果在不同文件系统和区域设置下是确定性的），glob 无匹配（或超出有界扫描）的词保持其字面形式；
-- **当命令通过 base64 解码器管道传输时解码内联 base64 token**（`echo <b64>|base64 -d|sh`）：解码后的可打印载荷会追加到归一化副本，因此规则匹配的是 shell 实际将执行的内容，而不只是密文。
+- **当命令链中包含解码器时解码编码的载荷**，并将解码后的可打印文本追加到归一化副本，因此规则匹配的是 shell 实际将执行的内容而非密文。解码过程识别常见的加载器形态，并持续展开嵌套层（最多三层）：
+  - 管道解码器 — `base64 -d`（也包括 `openssl enc -d -base64` / `openssl base64 -d`）、`base32 -d`、`xxd -r -p`（十六进制）：命令中每个 token 形态的词都会被解码（`echo <b64>|base64 -d|sh`、`echo <hex>|xxd -r -p|sh`）；解码结果本身仍是 token 的 token 会再次解码，因此 `echo <b64 of b64>|base64 -d|base64 -d|sh` 会得到最内层的载荷；
+  - 压缩 — 解码后的数据块若不是可打印文本而是 gzip/zlib 流（`base64 -d | gunzip` / `zcat` 加载器形态），则在构建检测到 zlib 时被解压（每个数据块最多 8 KiB；`--enable-guard-zlib`，自动检测；`php -i` 显示 `Payload inflate => zlib …`）。没有 zlib 时压缩数据块保持编码状态；bzip2/xz/zstd/lz4 流在任何构建上都无法继续展开；
+  - `rev` — 反转后的归一化命令会作为额外的匹配候选提供，因为那正是下一个管道阶段收到的文本（`echo '<reversed>'|rev|sh`）；
+  - 接收内联代码的解释器 — `python -c`、`perl -e`/`-E`、`php -r`/`-R`、`ruby -e`、`node -e`：载荷是代码*内部*的字符串字面量（`php -r 'eval(base64_decode("…"));'`、`python3 -c "import base64;exec(base64.b64decode('…'))"`），因此会扫描原始参数中嵌入的 base64/base64url（16 个以上字符）和十六进制串，并逐个解码。
+
+  该过程从不执行任何内容，并在每个维度上都有界（每段文本最多 4 个 token 和 8 个嵌入串，嵌套深度 3，每个数据块最多 8 KiB 解压输出，每次调用最多追加 32 KiB 载荷）。它只会*增加*匹配候选 — 原始参数的匹配仍先行执行 — 不包含上述解码器的命令其归一化结果与之前完全相同（没有 `base64 -d` 时 base64 形态的词保持原样）。
 
 这两项新增只会为规则引擎*增加*匹配候选（fail-safe：只多阻断，从不少阻断），并且在现有的单次归一化通道内运行 — 对于本就付出 `fork`/`execve` 代价的进程执行调用的冷路径而言只有几微秒。
 
@@ -478,6 +487,8 @@ imap_open  \{
 ### 缓冲的 LOG 写入（guard.log_buffer）
 
 启用 `guard.log_buffer=1`（可选 — 默认为 `0`，每行在发生时即写入）时，LOG 行**按请求缓冲**，成批到达文件 — 在请求结束时、缓冲超过 `guard.log_buffer_size` 时，或恰在下一条同步行之前。`BLOCK`、`ALLOW` 和 `TRUNCATED` 行总是在产生的那一刻同步写入，且写它们之前会先写出缓冲，文件保持时间顺序。通过 `tail -f` 观察日志的运维应预期长请求的 LOG 行在请求结束后出现；fail2ban 不受影响（它只匹配 `| BLOCK |` 行，这些行是同步的），通知器本就异步 tail。每行内的 request_id、IP/host/URI 上下文与时间戳不变 — 改变的只是 `write` 的时刻。C 侧的流重新验证（dev/inode 检查至多每秒一次）发生在缓冲写出时，因此长请求期间的轮转同样被接手。
+
+**`pcntl_fork()` 与缓冲区。** 请求进行中由 `pcntl_fork()` 创建的子进程会继承父进程内存的副本 — 其中包括已缓冲的 LOG 行。扩展挂钩 `pcntl_fork()` 仅为一个目的：在子进程中（调用返回 `0`）立即丢弃继承的缓冲区，因此 fork 之前记录的行只会由父进程在其关闭时写入一次。随后两个进程各自正常缓冲并刷写自己 fork 之后的行（各自带有自己的 `pid`）。该挂钩对策略是透明的 — 不做规则求值、不产生日志行，`pcntl_fork()` 不是可阻断的 sink — 子进程沿用父进程的 `request_id`，因为它继续的是同一个请求。未启用 `guard.log_buffer=1` 时无需重置任何内容，该挂钩只是直接透传。
 
 默认关闭的原因：默认模式是 `log`，而审计行在产生的那一刻价值最高 — 对正在查看日志的运维可见，并且在请求未执行关闭阶段就终止（崩溃、`kill -9`，或 PHP-FPM 在 `request_terminate_timeout` 时发送的 SIGTERM）时仍然留在磁盘上。这类请求被缓冲的 LOG 行会丢失。在 LOG 洪水场景下开启该选项是合理的取舍；BLOCK 证据从不依赖它。
 
@@ -722,6 +733,8 @@ sudo systemctl disable  php8.6-guard-webhook-notifier    # 不开机自启
 
 LOG 写入可以被批量化：启用 `guard.log_buffer=1`（可选，默认 `0`）时，LOG 行被追加到按请求的缓冲区 — 每个事件没有互斥锁、`flock`、`fflush` — 缓冲在请求结束时、下一条同步（BLOCK/ALLOW）行之前，或达到 64 KiB 上限（`guard.log_buffer_size`）时用一次 `fwrite` 写出。BLOCK/ALLOW 行保持同步路径（加锁 + `flock` + `fflush`）与之前完全一致，默认的 `guard.log_buffer=0` 保持逐行写入。在洪水下的 `log` 模式中，这消除了每事件的大部分系统调用开销，同时保持文件的时间顺序。
 
+**每请求的启动开销（`RINIT`）。** 未触发任何被钩住函数的请求在 guard 中只做两项文件系统检查：对规则文件和白名单文件的 `stat()` 以发现规则变更（两次系统调用），以及在配置了 `guard.policy_dir` 时对脚本路径执行 `realpath()` 以进行目录策略查找（少量 `readlink()` 调用，路径的每个组件一次）。`guard.reload_interval=N` 将两者都移出热路径：每个 worker 最多每 N 秒执行一次 `mtime` 检查并重新解析策略路径，因此其余每个请求的 `RINIT` 都不会产生任何 guard 系统调用（在一个处理 20 个请求的 worker 上用 `strace` 实测：默认设置下 20 次 `stat()` + 20 次 `realpath()`，`reload_interval=60` 时各 1 次）。代价是延迟 — 规则变更在 N 秒内生效，而不是在下一个请求时生效；脚本路径符号链接拓扑的变更也在 N 秒内被看到 — 因此对于繁忙的进程池建议在 1–5 秒范围内选择 N，而规则很少变更且必须立即生效时保持 `0`。`guard_reload()` 从不受该间隔延迟。
+
 ## 安全注意事项
 
 ### php-guard 不是沙盒
@@ -852,6 +865,8 @@ php-guard 钩住固定列表的内部函数和 `eval()`。以下已知执行汇*
 
 当文件 `mtime` 变化时，规则和白名单在 `RINIT` 中重新加载。写文件与下一个请求的 `RINIT` 之间存在窗口，期间新规则尚未激活。也存在竞态：某些文件系统上 `mtime` 分辨率粗糙（1 秒），因此快速的修改-修改循环可能被错过。目录策略仅在 `MINIT` 时加载 — 更改需要 FPM 重新加载。
 
+设置 `guard.reload_interval=N` 后，第一个窗口在每个 worker 上扩大到最多 N 秒（间隔之间会跳过 `mtime` 检查本身）；第二个竞态保持不变，`guard_reload()` 仍然立即生效。两个文件的 mtime 在加载时被记录，因此 worker 启动后的第一个请求不会再次加载刚刚读取过的规则文件（规则警告在启动时只打印一次，而不是每个阶段各一次）。
+
 ### `assert()` 是遗留
 
 `assert()` 因历史原因被钩住。在 PHP 7.2+ 上，它默认不将字符串参数作为代码评估（`zend.assertions` 控制编译，字符串评估在 PHP 7.2 中移除）。钩子无害但在现代 PHP 上不提供保护。不要依赖它。
@@ -890,11 +905,13 @@ php-guard 钩住固定列表的内部函数和 `eval()`。以下已知执行汇*
 - `request_id` 在请求的第一条被记录事件时惰性生成（不在 RINIT 中），格式为 `<boot16>-<rnd16>-<pid>-<ns>-<计数器>`（boot_id 前缀 + 通过 `getrandom(2)`/`/dev/urandom` 获得的 64 随机位；弱回退混合 pid、栈地址和 `rand()` 并警告一次），并在 RSHUTDOWN 中释放。设置了 `guard.incoming_request_id_header` 时由代理/APM 的值（经严格校验）取代。
 - 请求上下文（`$_SERVER` 值）按被记录的事件惰性解析（`ensure_server_loaded()`）；没有 hook 调用、没有日志行的请求不会触及任何超全局变量或熵源。
 - Hook 分发是 MINIT 时安装的直接 `zif_handler` 替换（`zend_compile_string`/`zend_compile_file` 同样为指针替换）— 不覆盖 `zend_execute_ex`，因此 Zend VM/JIT 优化保持启用。
-- 目录策略在 `RINIT` 中每请求解析一次并存入模块全局（`guard.mode`、`guard.allow_log_file`）；被钩住的调用通过普通全局读取获取 — 没有每次调用的前缀遍历，也无缓存需求。
+- 目录策略在 `RINIT` 中每请求解析一次并存入模块全局（`guard.mode`、`guard.allow_log_file`）；被钩住的调用通过普通全局读取获取 — 没有每次调用的前缀遍历。当 `guard.reload_interval > 0` 时，脚本路径的 `realpath()` 结果按脚本路径缓存（8 个条目），缓存最多每个间隔清空一次，从而将符号链接拓扑变化的滞后限制在该间隔之内。
+- `guard.reload_interval` 同时限制规则/白名单 `mtime` 检查的频率：每个进程保存上次检查的 `CLOCK_MONOTONIC` 时间戳（原子变量；通过 compare-exchange 让一个 ZTS 线程执行检查），每条加载路径 — `MINIT`、自动重新加载和 `guard_reload()` — 都会重新开始计时窗口。文件 mtime 在加载时记录，因此 `MINIT` 之后的第一个 `RINIT` 不再重新读取规则文件。
+- `pcntl_fork()` 以透明方式被挂钩：在子进程中丢弃继承的请求 LOG 缓冲区副本，因此缓冲的 LOG 行永远不会被两个进程各写一次。该挂钩中不进行规则求值，也不记录日志。
 - 可选的 `guard.log_buffer=1`（64 KiB 上限）将 LOG 行按请求缓冲并成批写入；默认每行同步写入，BLOCK/ALLOW/TRUNCATED 始终保持同步。
 - HTTP 头按请求缓存：缓存在请求首次评估 `header`/`user_agent` 条件时惰性构建，在 RSHUTDOWN 中释放；规则不需要头的请求永远不会构建它。
 - 参数和规则中的特殊字符在记录前会被转义（所有 C0 控制字符和 DEL 写作 `\xNN`）。
-- 进程函数调用被匹配两次（原始与 shell 归一化的参数串），且仅在 `block_pattern` 模式下；在 `log`/`block_all` 中归一化副本不被使用，该通道被跳过。两个通道均受 `guard.max_arg_length` 约束。
+- 进程函数调用被匹配两次（原始与 shell 归一化的参数串），且仅在 `block_pattern` 模式下；在 `log`/`block_all` 中归一化副本不被使用，该通道被跳过。两个通道均受 `guard.max_arg_length` 约束。归一化器中的解码步骤仅在命令包含解码器（`base64`/`base32`/`xxd -r`/`openssl … -d`、`rev`，或带有内联代码标志的解释器）时运行，从不执行任何内容，并且有界：每段文本 4 个 token 和 8 个嵌入串，嵌套深度 3，每个数据块 8 KiB 解压输出，每次调用 32 KiB 追加载荷；解码出的文本只会被追加到匹配主题中 — 从不执行或记录。
 - 机密脱敏从不作用于匹配器：规则看到的是原始的字符串化参数，ERE 形态仅为日志副本生成。
 - ZTS 互斥锁保护所有规则表的修改与查找；不加锁读取的标志（`guard_need_headers`、`guard_need_bt_file`、`guard_include_rules_present`、一次性的 `openlog()` 标志）为 C11 原子量。
 - 额外的始终可用互斥锁序列化进程内的日志写入。

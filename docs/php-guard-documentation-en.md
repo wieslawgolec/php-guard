@@ -62,7 +62,7 @@ The extension is regularly tested against PHP 8.6 (GA) and 8.7 (git master). The
 - Three main operating modes plus an explicit `none`/`disabled` state.
 - Directory policies via `policy.d/` (INI-style files that override mode and allow-log per path prefix; longest match wins).
 - Extended rule / whitelist syntax with optional `field=pattern` conditions (`file`, `backtrace_file`, `header`, `header.<Name>`, `user_agent`), glob wildcards and quoted values; ANDed; classic two-token rules fully supported.
-- Shell-normalized rule matching for the process functions (`exec`, `system`, `shell_exec`, `passthru`, `proc_open`, `popen`, `pcntl_exec`): rules are also evaluated against a normalized copy of the arguments (quotes stripped, `\x`/octal and `$'…'` ANSI-C escapes decoded, `${IFS}`/`$IFS` expanded to a space, unquoted newlines/tabs folded).
+- Shell-normalized rule matching for the process functions (`exec`, `system`, `shell_exec`, `passthru`, `proc_open`, `popen`, `pcntl_exec`): rules are also evaluated against a normalized copy of the arguments (quotes stripped, `\x`/octal and `$'…'` ANSI-C escapes decoded, `${IFS}`/`$IFS` expanded to a space, unquoted newlines/tabs folded), with path globs expanded against the filesystem and encoded payloads decoded when the command chain contains a decoder — `base64`/`base32`/hex (`xxd -r`), nested layers, gzip/zlib blobs (zlib build), `rev`, and payloads inside `python -c` / `perl -e` / `php -r` one-liners.
 - Bounded array rendering: array arguments render as `[elem1 elem2 …]` (strings/ints inlined, up to 8 elements, nesting depth 1) so `proc_open(['/bin/sh','-c',$cmd])` and `pcntl_exec` argv are visible to rules. String keys render as `key=value`, so env maps like `proc_open($cmd, $spec, $pipes, $cwd, ['LD_PRELOAD' => $path])` are visible to rules (previously the variable name lived in the key and was never matchable).
 - Per-request log line cap (`guard.max_log_lines_per_request`, default 1000); after the cap, one `TRUNCATED` line is emitted and further lines are suppressed for that request.
 - Log file size cap (`guard.max_log_size`, default 104857600 = 100 MiB); writes are skipped with a single warning until the file is rotated.
@@ -72,7 +72,7 @@ The extension is regularly tested against PHP 8.6 (GA) and 8.7 (git master). The
 - Startup warnings when `ffi.enable=true` (`FFI::cdef()` bypasses the hooks), when the `imap` extension is loaded (`imap_open()` is hooked, but its mailbox argument is a known RCE vector — the warning asks for rules or a directory policy to cover it) and when `mailparse` is loaded (part of the `sendmail`/`LD_PRELOAD` surface); plus a notice that `block_pattern` is a best-effort denylist and a warning when `block_pattern` runs with `empty_rules_action=allow` and no usable rules (every hooked call would be allowed).
 - `guard.empty_rules_action` (`allow` / `block` / `log`) controls behaviour when no usable rules are loaded (**default `block`** — fail-closed).
 - Optional separate allow-log file.
-- Automatic rules reload when the rules or whitelist file mtime changes (checked in RINIT).
+- Automatic rules reload when the rules or whitelist file mtime changes (checked in RINIT, or at most once per `guard.reload_interval` seconds per worker when that opt-in throttle is set — then a clean request runs `RINIT` without any guard syscall).
 - Hardened loading for rules, whitelist and policy files: `O_NOFOLLOW`, owner/group checked against `guard.policy_owner` / `guard.policy_group`, refusal of world-writable and non-regular files, 4 MiB size limit. The `guard.policy_dir` **directory itself** gets the same owner/group and world-writable checks (on a shared host a world-writable policy directory would allow files to be swapped while they are being loaded); a missing directory is a silent no-op.
 - Directory policies understand the same `guard.mode` vocabulary as `php.ini` — `log`, `block_all`, `block_pattern`, `none` / `disabled`.
 - Fast path for small rule sets; hash index when ≥ 200 rules. A `*` (any-function) rule no longer disables the index: wildcard rules are kept in a small side list that is walked after the hash lookup.
@@ -175,6 +175,7 @@ Or use `build.sh` for multi-version builds. Install `guard.so` and enable via `p
 
 - `pthread.h` and a working `pthread_mutex_lock` are **required** (the log-write lock is used on every build, not only under ZTS); `-lpthread` is added only when libc does not provide the symbol itself (glibc ≥ 2.34 does).
 - `sys/random.h` / `sys/syscall.h` are probed: when the `getrandom(2)` path cannot be compiled, configure warns that `request_id` will use `/dev/urandom` instead of failing later.
+- `zlib.h` / `libz` are auto-detected (`--enable-guard-zlib`): when present, the shell normalizer can inflate gzip/zlib payloads (`base64 -d | gunzip`); without them — or with `--disable-guard-zlib` — compressed payloads stay encoded and every other decoder works unchanged (`php -i` shows `Payload inflate`). Like PCRE2, this uses the shared libz PHP itself already links on distro builds.
 
 #### Source layout
 
@@ -225,6 +226,7 @@ guard.test_rule=
 guard.incoming_request_id_header=
 guard.log_buffer=0
 guard.log_buffer_size=65536
+guard.reload_interval=0
 ```
 
 All settings are `PHP_INI_SYSTEM` (including `guard.mode`). Directory-specific overrides are handled by policy files, not `.user.ini`.
@@ -255,6 +257,7 @@ Default values:
 - `guard.incoming_request_id_header` → empty (off; when set to an HTTP header name such as `X-Request-ID`, the header's value becomes the `request_id` of every guard log line of the request — proxy/APM correlation; falls back to the generated id when the header is missing or unsafe)
 - `guard.log_buffer` → `0` (off; every line is written synchronously; `1` buffers LOG lines per request and writes them in one batch — see Log Format)
 - `guard.log_buffer_size` → `65536` (64 KiB; the LOG buffer is flushed immediately when it exceeds this many bytes, `0` disables the cap)
+- `guard.reload_interval` → `0` (the rules/whitelist `mtime` check and the directory-policy path resolution run on every request — the historic behaviour; `N` seconds runs each of them at most once per N seconds per worker, so a request that triggers no hooked function runs `RINIT` without a single guard syscall — see Performance)
 
 `guard.empty_rules_action` controls what happens in `block_pattern` mode when no usable rules are loaded:
 
@@ -458,7 +461,13 @@ This bounded rendering makes `proc_open(['/bin/sh','-c',$cmd])` and `pcntl_exec(
 - `${IFS}` and bare `$IFS` are expanded to a space (`cat${IFS}/etc/passwd` → `cat /etc/passwd`);
 - unquoted newlines, carriage returns and tabs are folded to spaces;
 - **wildcard globs in absolute path words are expanded against the filesystem** the way the executing shell would (`/b?n/c?t` → `/bin/cat`), so a rule on the real binary catches the obfuscated invocation; multiple matches expand to the space-joined list in lexical order (shells sort pathname expansion; byte order is used here so the result is deterministic across filesystems and locales), and words whose globs have no match (or exceed the bounded scan) keep their literal form;
-- **inline base64 tokens are decoded when the command pipes through a base64 decoder** (`echo <b64>|base64 -d|sh`): the decoded, printable payload is appended to the normalized copy, so rules match what the shell will actually execute, not just the ciphertext.
+- **encoded payloads are decoded when the command chain contains a decoder**, and the decoded, printable text is appended to the normalized copy, so rules match what the shell will actually execute rather than the ciphertext. The decode pass recognizes the common loader shapes and keeps unwrapping nested layers (up to three deep):
+  - pipe decoders — `base64 -d` (also `openssl enc -d -base64` / `openssl base64 -d`), `base32 -d`, `xxd -r -p` (hex): every token-shaped word of the command is decoded (`echo <b64>|base64 -d|sh`, `echo <hex>|xxd -r -p|sh`); a token whose decoded form is itself a token is decoded again, so `echo <b64 of b64>|base64 -d|base64 -d|sh` yields the innermost payload;
+  - compression — a decoded blob that is not printable text but a gzip/zlib stream (the `base64 -d | gunzip` / `zcat` loader) is inflated, up to 8 KiB per blob, when the build found zlib (`--enable-guard-zlib`, auto-detected; `php -i` shows `Payload inflate => zlib …`). Without zlib the compressed blob stays encoded; bzip2/xz/zstd/lz4 streams cannot be followed on any build;
+  - `rev` — the reversed normalized command is offered as an extra match candidate, because that is the text the next pipe stage receives (`echo '<reversed>'|rev|sh`);
+  - interpreters handed inline code — `python -c`, `perl -e`/`-E`, `php -r`/`-R`, `ruby -e`, `node -e`: the payload is a string literal *inside* the code (`php -r 'eval(base64_decode("…"));'`, `python3 -c "import base64;exec(base64.b64decode('…'))"`), so the raw arguments are scanned for embedded base64/base64url (16+ characters) and hex runs and each is decoded.
+
+  The pass never executes anything and is bounded in every dimension (at most 4 tokens and 8 embedded runs per text, nesting depth 3, 8 KiB inflate output per blob, 32 KiB of appended payload per call). It only ever *adds* match candidates — the raw-argument pass still runs first — and a command without one of these decoders is normalized exactly as before (a base64-shaped word without `base64 -d` is left alone).
 
 Both additions only ever *add* match candidates for the rule engine (fail-safe: more blocking, never less) and run inside the existing single normalization pass — a few microseconds on the cold path of a process-execution call that is already paying `fork`/`execve`.
 
@@ -483,6 +492,8 @@ Timestamps are ISO-8601 UTC with millisecond precision (`2026-12-24T15:00:00.123
 ### Buffered LOG writes (guard.log_buffer)
 
 With `guard.log_buffer=1` (opt-in — the default is `0`, every line is written as it happens), LOG lines are **buffered per request** and reach the file in one batch — at request end, when the buffer exceeds `guard.log_buffer_size`, or right before the next synchronous line. `BLOCK`, `ALLOW` and `TRUNCATED` lines are always written synchronously, the moment they are produced, and a flush happens before them so the file stays in chronological order. Operators tailing the log should expect the LOG rows of a long request to appear when the request finishes; fail2ban is unaffected (it matches only `| BLOCK |` lines, which are synchronous) and the notifier tails asynchronously anyway. The request_id, IP/host/URI context and timestamps inside each line are unchanged — only the moment of the `write` moves. The C-side stream revalidation (dev/inode check at most once per second) happens at flush time, so a rotation that occurs during a long request is picked up the same way.
+
+**`pcntl_fork()` and the buffer.** A child created by `pcntl_fork()` in the middle of a request inherits a copy of its parent's memory — including the buffered LOG lines. The extension hooks `pcntl_fork()` for exactly one purpose: in the child (the call returned `0`) the inherited buffer is dropped immediately, so the lines logged before the fork are written once, by the parent, at the parent's shutdown. Both processes then buffer and flush their own post-fork lines normally (each carrying its own `pid`). The hook is transparent for the policy — no rule evaluation, no log line, `pcntl_fork()` is not a blockable sink — and the forked child keeps the parent's `request_id`, since it continues the same request. Without `guard.log_buffer=1` there is nothing to reset and the hook is a plain pass-through.
 
 Why it is off by default: the default mode is `log`, and an audit row is worth most at the moment it is produced — visible to an operator tailing the file, and still on disk when a request dies without a shutdown (a crash, a `kill -9`, or the SIGTERM PHP-FPM sends a worker at `request_terminate_timeout`). Buffered LOG rows of such a request are lost. Turn it on for LOG floods, where trading that for one `fwrite` per request is the right call; `BLOCK` evidence never depends on it.
 
@@ -730,6 +741,8 @@ The log stream is cached per path (opened once, `flock` + `fflush` per line) ins
 
 LOG writes can be batched: with `guard.log_buffer=1` (opt-in, default `0`) a LOG line is appended to a request-scoped buffer — no mutex, no `flock`, no `fflush` per event — and the buffer is written with a single `fwrite` at request end, before the next synchronous (BLOCK/ALLOW) line, or when the 64 KiB cap (`guard.log_buffer_size`) is reached. BLOCK/ALLOW lines keep the synchronous path (lock + `flock` + `fflush`) exactly as before, and the default `guard.log_buffer=0` keeps the per-line writes. In `mode=log` under a flood this removes most of the per-event syscall cost while keeping the file in chronological order.
 
+**Per-request startup cost (`RINIT`).** A request that triggers no hooked function does no work in guard except two filesystem checks: the `stat()` of the rules and whitelist files that detects a rules change (two syscalls), and — when `guard.policy_dir` is configured — the `realpath()` of the script path for the directory-policy lookup (a handful of `readlink()` calls, one per path component). `guard.reload_interval=N` removes both from the hot path: each worker performs the `mtime` check and re-resolves the policy paths at most once every N seconds, so every other request runs an `RINIT` without a single guard syscall (measured with `strace` on a worker serving 20 requests: 20 `stat()` + 20 `realpath()` with the default, 1 of each with `reload_interval=60`). The trade-off is latency — a rules change becomes active within N seconds instead of at the next request, and a change in a script path's symlink topology is seen within N seconds — so pick N in the 1–5 s range for a busy pool and leave it at `0` when rules are changed rarely and must apply immediately. `guard_reload()` is never delayed by the interval.
+
 ## Security Considerations
 
 ### php-guard is not a sandbox
@@ -860,6 +873,8 @@ If `regcomp()` fails on a rule line, a warning is emitted and the rule is ignore
 
 Rules and whitelist are reloaded in `RINIT` when the file `mtime` changes. There is a window between writing the file and the next request's `RINIT` where the new rules are not yet active. There is also a race: `mtime` resolution is coarse on some filesystems (1 s), so a fast modify-modify cycle can be missed. Directory policies are loaded only at `MINIT` — changes require an FPM reload.
 
+With `guard.reload_interval=N` the first window grows to at most N seconds per worker (the `mtime` check itself is skipped between intervals); the second race is unchanged, and `guard_reload()` remains immediate. The mtime of both files is recorded when they are loaded, so the first request after a worker start does not re-load a rules file it has just read (rule warnings are printed once at startup, not once per phase).
+
 ### `assert()` is legacy
 
 `assert()` is hooked for historical reasons. On PHP 7.2+ it does not evaluate string arguments as code by default (`zend.assertions` controls compilation, and string evaluation was removed in PHP 7.2). The hook is harmless but provides no protection on modern PHP. Do not rely on it.
@@ -898,11 +913,13 @@ The primary script itself is compiled through the same hook: with `guard.include
 - `request_id` is generated lazily on the first logged event (not in RINIT) as `<boot16>-<rnd16>-<pid>-<ns>-<counter>` (boot_id prefix + 64 random bits via `getrandom(2)`/`/dev/urandom`; the weak fallback mixes pid, a stack address and `rand()` and warns once) and released in RSHUTDOWN. A configured `guard.incoming_request_id_header` replaces it with the proxy/APM value (strictly validated).
 - Request context (`$_SERVER` values) is resolved lazily per logged event (`ensure_server_loaded()`); a request with no hooked calls and no log lines touches no superglobal and no entropy source.
 - Hook dispatch is a direct `zif_handler` replacement installed at MINIT (`zend_compile_string`/`zend_compile_file` are pointer-swapped too) — no `zend_execute_ex` override, so the Zend VM/JIT optimizations stay enabled.
-- Directory policies resolve once per request in `RINIT` into module globals (`guard.mode`, `guard.allow_log_file`); hooked calls read them via plain global reads — there is no per-call prefix traversal and nothing to cache.
+- Directory policies resolve once per request in `RINIT` into module globals (`guard.mode`, `guard.allow_log_file`); hooked calls read them via plain global reads — there is no per-call prefix traversal. With `guard.reload_interval > 0` the `realpath()` of the script path is cached per script path (8 entries) and the cache is dropped at most once per interval, which bounds the staleness of a symlink-topology change to the interval.
+- `guard.reload_interval` also throttles the rules/whitelist `mtime` check: a `CLOCK_MONOTONIC` timestamp of the last check is kept per process (an atomic; a compare-exchange lets one ZTS thread run the check), and every load path — `MINIT`, the auto-reload and `guard_reload()` — restarts the window. The file mtimes are recorded at load time, so the first `RINIT` after `MINIT` no longer re-reads the rules file.
+- `pcntl_fork()` is hooked transparently: in the child the inherited copy of the request's LOG buffer is discarded, so buffered LOG lines are never written by two processes. No rule evaluation or logging happens in that hook.
 - LOG lines can be buffered per request (`guard.log_buffer=1`, opt-in; 64 KiB cap) and written in one batch; by default every line is written synchronously, and BLOCK/ALLOW/TRUNCATED always stay synchronous.
 - HTTP headers are cached per request: the cache is built lazily on the first `header`/`user_agent` condition evaluation of a request and freed in RSHUTDOWN; requests whose rules need no headers never build it.
 - All special characters in arguments and rules are escaped before logging (every C0 control and DEL as `\xNN`).
-- Process-function calls are matched twice (raw and shell-normalized argument string) in `block_pattern` mode only; in `log`/`block_all` the normalized copy is never used and the pass is skipped. Both passes are bounded by `guard.max_arg_length`.
+- Process-function calls are matched twice (raw and shell-normalized argument string) in `block_pattern` mode only; in `log`/`block_all` the normalized copy is never used and the pass is skipped. Both passes are bounded by `guard.max_arg_length`. The decode step inside the normalizer runs only when the command contains a decoder (`base64`/`base32`/`xxd -r`/`openssl … -d`, `rev`, or an interpreter with an inline-code flag), never executes anything, and is bounded: 4 tokens and 8 embedded runs per text, nesting depth 3, 8 KiB of inflate output per blob, 32 KiB of appended payload per call; decoded text is only ever appended to the match subject, never executed or logged.
 - Secret redaction never feeds the matcher: rules see the raw stringified arguments, the ERE shape is produced only for the log copy.
 - ZTS mutex protects all rule-table mutations and lookups; the flags read without the mutex (`guard_need_headers`, `guard_need_bt_file`, `guard_include_rules_present`, the one-shot `openlog()` flag) are C11 atomics.
 - An additional always-available mutex serializes log writes within a process.

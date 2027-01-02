@@ -89,9 +89,16 @@
  * same grammar, same behaviour.  All guard_rule_matches() callers hold
  * GUARD_LOCK() and the engine is single-threaded on NTS builds, so the
  * per-rule pcre2_match_data can be shared. */
+/* Rule engine / policy files: PCRE2 when built with libpcre2-8, and zlib
+ * for inflating gzip/zlib payloads during shell normalization
+ * (--enable-guard-zlib, default auto-detect).  Without zlib the decode
+ * pass simply has no inflate step; everything else is identical. */
 #ifdef HAVE_GUARD_PCRE2
 # define PCRE2_CODE_UNIT_WIDTH 8
 # include <pcre2.h>
+#endif
+#ifdef HAVE_GUARD_ZLIB
+# include <zlib.h>
 #endif
 
 #ifndef O_CLOEXEC
@@ -258,6 +265,10 @@ ZEND_BEGIN_MODULE_GLOBALS(guard)
     zend_long    log_lines_this_request;
     zend_bool    log_limit_reached;
     zend_string *request_id;
+    zend_long    reload_interval;  /* guard.reload_interval (seconds): the
+                                     * rules/whitelist mtime check and the
+                                     * policy realpath run at most this often
+                                     * per worker; 0 = every request        */
 
     /* Per-request HTTP header cache for field conditions (built lazily
      * on the first header/user_agent condition evaluation, freed in

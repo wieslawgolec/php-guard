@@ -89,6 +89,7 @@ See CHANGELOG.md for the complete list.
     <file name="test_proc_open_env.php" role="test" />
     <file name="test_putenv_redact.php" role="test" />
     <file name="test_reload.php" role="test" />
+    <file name="test_reload_interval.php" role="test" />
     <file name="test_request_id.php" role="test" />
     <file name="test_request_vars.php" role="test" />
     <file name="test_rule_action_log.php" role="test" />

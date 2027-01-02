@@ -2,13 +2,17 @@
 // tests/test_shell_normalize.php
 //
 // The shell-normalized rule pass (block_pattern + process functions)
-// gained two cold-path normalizations; this test pins them down plus the
+// gained cold-path normalizations; this test pins them down plus the
 // historic behaviour (quote stripping, ${IFS}, ANSI-C) as regression
 // guards after the word-buffered rewrite:
 //   1. wildcard globs in absolute path words expand against the
 //      filesystem (/b?n/ec?o -> /bin/echo),
-//   2. inline base64 tokens are decoded when the command pipes through
-//      base64 -d, so rules see the payload the shell would execute.
+//   2. encoded payloads are decoded when the command chain contains a
+//      decoder, so rules match the payload the shell would execute:
+//      base64 (single and nested), base32, hex (xxd -r -p), gzip/zlib
+//      blobs (base64 -d | gunzip; needs a build with zlib), reversed
+//      text (rev) and payloads inside interpreter one-liners
+//      (php -r, python -c, perl -e).
 //
 // Every payload here is harmless when NOT blocked (echo/cat /dev/null):
 // the test only asserts the block verdicts.
@@ -123,6 +127,119 @@ check('ANSI-C $\'...\' decoding still works',
 list($t, $r) = try_exec('', function () { exec("cat /dev/null"); });
 check('plain args still match directly',
       $t && $r === '\\bcat\\b');
+
+/* ---- chained / nested encodings ---- */
+
+// 7. double base64: the decoded layer is itself a base64 token
+$b64x2 = base64_encode($b64);
+file_put_contents($rules_path, "exec\tphp-guard-b64-token\n");
+guard_reload();
+$cmd = 'echo ' . $b64x2 . '|base64 -d|base64 -d|sh';
+list($t, $r) = try_exec('', function () use ($cmd) { exec($cmd); });
+check('double base64 (base64 -d | base64 -d) is unwrapped to the payload and blocked',
+      $t && $r === 'php-guard-b64-token');
+
+// 8. hex piped through xxd -r -p
+$hex = bin2hex('echo php-guard-hex-token');
+file_put_contents($rules_path, "exec\tphp-guard-hex-token\n");
+guard_reload();
+$cmd = 'echo ' . $hex . '|xxd -r -p|sh';
+list($t, $r) = try_exec('', function () use ($cmd) { exec($cmd); });
+check('hex piped through xxd -r -p is decoded and blocked',
+      $t && $r === 'php-guard-hex-token');
+
+// 9. the same hex token WITHOUT a decoder is left alone
+list($t, $r) = try_exec('', function () use ($hex) { exec('frob ' . $hex . ' 2>/dev/null'); });
+check('hex-shaped word without xxd -r is left alone', !$t);
+
+// 10. rev: the text the shell feeds to the next stage is reversed
+file_put_contents($rules_path, "exec\t\\bphp-guard-rev-token\\b\n");
+guard_reload();
+$cmd = "echo '" . strrev('echo php-guard-rev-token') . "'|rev|sh";
+list($t, $r) = try_exec('', function () use ($cmd) { exec($cmd); });
+check('reversed text piped through rev is restored and blocked',
+      $t && $r === '\\bphp-guard-rev-token\\b');
+
+// 11. a command containing rev but no encoded payload is untouched
+file_put_contents($rules_path, "exec\t\\bphp-guard-rev-token\\b\n");
+guard_reload();
+list($t, $r) = try_exec('', function () { exec('echo plain | rev'); });
+check('rev without a matching payload does not block', !$t);
+
+// 12. interpreters decoding in memory: php -r / python -c / perl -e.
+//     The payload is a string literal INSIDE the inline code, so only
+//     the embedded-run scan can see it.
+$intr = array(
+    array('php -r (eval(base64_decode("…")))',
+          'php -r ' . escapeshellarg('eval(base64_decode("' . base64_encode('eval("echo php-guard-intr-token;");') . '"));'),
+          'php-guard-intr-token'),
+    array('python3 -c (exec(base64.b64decode(…)))',
+          'python3 -c ' . escapeshellarg('import base64;exec(base64.b64decode("' . base64_encode('exec("echo php-guard-py-token")') . '"))'),
+          'php-guard-py-token'),
+    array('perl -e (eval decode_base64("…"))',
+          'perl -MMIME::Base64 -e ' . escapeshellarg('eval decode_base64("' . base64_encode('exec("echo php-guard-perl-token")') . '")'),
+          'php-guard-perl-token'),
+);
+foreach ($intr as $probe) {
+    file_put_contents($rules_path, "exec\t" . $probe[2] . "\n");
+    guard_reload();
+    $cmd = $probe[1];
+    list($t, $r) = try_exec('', function () use ($cmd) { exec($cmd . ' 2>/dev/null'); });
+    check('interpreter one-liner ' . $probe[0] . ' exposes the inline payload and blocks',
+          $t && $r === $probe[2]);
+}
+
+// 13. a base64-shaped word inside an interpreter command without the
+//     inline-code flag is NOT decoded (no context)
+file_put_contents($rules_path, "exec\tphp-guard-b64-token\n");
+guard_reload();
+list($t, $r) = try_exec('', function () use ($b64) { exec('php -v ' . $b64 . ' 2>/dev/null'); });
+check('interpreter without inline-code flag does not trigger the decode', !$t);
+
+// 14. base64 -d | gunzip: the blob is compressed.  The gzip stream of
+//     "echo php-guard-gzip-token\n" is constant (header mtime 0), so no
+//     ext/zlib is needed to build the probe.  Only a build with zlib can
+//     follow it; the phpinfo() row says which one this is.
+$gzip_b64 = 'H4sIAAAAAAACA0tNzshXKMgo0E0vTSxK0U2vyizQLcnPTs3jAgCRA2W+GgAAAA==';
+ob_start();
+phpinfo(INFO_MODULES);
+$info = (string)ob_get_clean();
+$has_inflate = preg_match('/Payload inflate\s*=>\s*zlib/', $info) === 1;
+file_put_contents($rules_path, "exec\tphp-guard-gzip-token\n");
+guard_reload();
+$cmd = 'echo ' . $gzip_b64 . '|base64 -d|gunzip|sh';
+list($t, $r) = try_exec('', function () use ($cmd) { exec($cmd); });
+if ($has_inflate) {
+    check('base64 -d | gunzip: the gzip blob is inflated and the payload blocked',
+          $t && $r === 'php-guard-gzip-token');
+} else {
+    echo "SKIP: built without zlib (phpinfo: Payload inflate => unavailable) - compressed payloads stay encoded\n";
+    check('built without zlib: the compressed payload is not decoded (no false block)',
+          !$t);
+}
+
+// 15. openssl as the base64 decoder (openssl enc -d -base64)
+$zlib_b64 = 'eJxLTc7IVyjIKNBNL00sStGtyslM0i3Jz07N4wIAgqIJfg==';   // zlib stream of "echo php-guard-zlib-token\n"
+file_put_contents($rules_path, "exec\tphp-guard-zlib-token\n");
+guard_reload();
+$cmd = 'echo ' . $zlib_b64 . '|openssl enc -d -base64|zcat|sh';
+list($t, $r) = try_exec('', function () use ($cmd) { exec($cmd . ' 2>/dev/null'); });
+if ($has_inflate) {
+    check('openssl enc -d -base64 followed by zcat: decoded, inflated and blocked',
+          $t && $r === 'php-guard-zlib-token');
+} else {
+    check('built without zlib: openssl + zcat payload is not decoded (no false block)',
+          !$t);
+}
+
+// 16. base32 -d
+$b32 = 'MVRWQ3ZAOBUHALLHOVQXEZBNMIZTELLUN5VWK3Q=';   // base32("echo php-guard-b32-token")
+file_put_contents($rules_path, "exec\tphp-guard-b32-token\n");
+guard_reload();
+$cmd = 'echo ' . $b32 . '|base32 -d|sh';
+list($t, $r) = try_exec('', function () use ($cmd) { exec($cmd . ' 2>/dev/null'); });
+check('base32 -d payload is decoded and blocked',
+      $t && $r === 'php-guard-b32-token');
 
 echo "\n=== Summary ===\nPassed: $passed\nFailed: $failed\n";
 exit($failed > 0 ? 1 : 0);

@@ -68,7 +68,7 @@ Hunting mode — `guard.mode=log` + `guard.backtrace_log=1` — records every ho
 [2026-12-31T16:09:32.926Z] | 17868 | e39e16ce292d43a1-2045b36da170605d-17868-1798733372926188620-0 | 203.0.113.7 | www.example.com | /profile | POST | Mozilla/5.0 | shell_exec | c'a't /etc/hostname | /var/www/html/uploads/avatar.jpg.php:14 | LOG		include@/var/www/html/index.php:42 \x3e\x3e shell_exec@/var/www/html/uploads/avatar.jpg.php:14
 ```
 
-That `c'a't` still gets *matched* against your plain `cat` rules: for the process functions, guard also evaluates a **shell-normalized** copy of the arguments (quotes stripped, `${IFS}` expanded, ANSI-C escapes decoded, path globs expanded, `base64 -d` payloads decoded).
+That `c'a't` still gets *matched* against your plain `cat` rules: for the process functions, guard also evaluates a **shell-normalized** copy of the arguments (quotes stripped, `${IFS}` expanded, ANSI-C escapes decoded, path globs expanded, and encoded payloads decoded whenever the command chain contains a decoder — `base64`/`base32`/hex pipes, nested layers, `gunzip`/`zcat` blobs, `rev`, and the string literals inside `python -c` / `perl -e` / `php -r` one-liners).
 
 A blocked exploit — `guard.mode=block_pattern` + `guard.log_request_vars=1` — with the request payload captured and secrets redacted to a paste-able ERE shape:
 
@@ -101,7 +101,8 @@ Fail-closed defaults: `block_pattern` with no usable rules **blocks** (`guard.em
 
 - **Hooks & policies** — 13 dangerous functions + `eval()`, log-only visibility hooks for `include`/`require` and `error_log()`, and a secure per-directory policy system (longest-prefix match, loaded at MINIT with `O_NOFOLLOW` + ownership checks).
 - **A rule engine, not just grep** — POSIX ERE (or PCRE2 with JIT, auto-detected at build time), per-function indexing, ANDed field conditions (`file=`, `backtrace_file=`, `header.<Name>=`, `user_agent=`), and per-rule `action=log` for staged rollouts from log to block without gambling the ruleset.
-- **Obfuscation resistance** — the process functions are matched again against a shell-normalized copy of the arguments: quote stripping (`c'a't`), `${IFS}`, ANSI-C `$'…'` escapes, filesystem glob expansion (`/b?n/c?t` → `/bin/cat`), and inline `base64 -d` payload decoding.
+- **Obfuscation resistance** — the process functions are matched again against a shell-normalized copy of the arguments: quote stripping (`c'a't`), `${IFS}`, ANSI-C `$'…'` escapes, filesystem glob expansion (`/b?n/c?t` → `/bin/cat`), and payload decoding for the common loader chains — `base64 -d` (single or nested), `openssl … -d -base64`, `base32 -d`, `xxd -r -p`, `base64 -d | gunzip` (zlib build), `rev`, and the inline payloads of `python -c`, `perl -e` and `php -r`.
+- **No per-request syscalls when you opt in** — with `guard.reload_interval=N` the rules `mtime` check and the policy-path lookup run at most once per N seconds per worker, so a clean request's `RINIT` makes no guard syscall at all; `guard_reload()` stays immediate.
 - **Forensic logging** — text or JSON lines, ISO-8601 UTC ms timestamps, request IDs unique across hosts and boots, backtraces, `$_GET/$_POST/$_COOKIE` capture on BLOCK with secret values redacted to ERE shapes, and `[cli:user=…,script=…,parent=…]` context for console/cron runs.
 - **Alerting & integrations** — an async webhook notifier daemon (WeCom, Slack, Discord, or generic JSON) with dedup/batching/rate limits, a syslog/journald channel for BLOCK events, and a shipped fail2ban filter.
 - **Hardened by default** — fail-closed empty rules, per-request line / log-size / argument-length caps, hardened rule/whitelist/policy loading, ZTS-safe, PHP 7.0–8.7.

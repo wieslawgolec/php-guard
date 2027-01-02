@@ -8,6 +8,12 @@ PHP_ARG_ENABLE(guard-pcre2, whether to use PCRE2 (with JIT) for guard rule match
 [  --enable-guard-pcre2  Use libpcre2-8 (JIT) for rule matching when available
                           (default: auto-detect; falls back to POSIX regexec)], yes, no)
 
+dnl Same feature-flag form as guard-pcre2 (see above).
+PHP_ARG_ENABLE(guard-zlib, whether to inflate gzip/zlib payloads during shell normalization,
+[  --enable-guard-zlib   Inflate gzip/zlib payloads (base64 -d | gunzip) during
+                          shell normalization when zlib is available
+                          (default: auto-detect; without zlib the blob is left encoded)], yes, no)
+
 if test "$PHP_GUARD" != "no"; then
 
   dnl pthread is required unconditionally (not only under ZTS):
@@ -74,6 +80,30 @@ pcre2_code *code = 0;
     fi
   else
     AC_MSG_NOTICE([guard: guard-pcre2 disabled; using POSIX regexec for rule matching])
+  fi
+
+  dnl Payload inflation.  The shell normalizer decodes encoded payloads so
+  dnl rules match what the shell will execute; a gzip/zlib blob (the
+  dnl `echo <b64> | base64 -d | gunzip | sh` loader shape) can only be
+  dnl followed with zlib's inflate().  zlib is auto-detected like PCRE2
+  dnl and is optional: without the header/library, or with
+  dnl --disable-guard-zlib, compressed payloads simply stay encoded
+  dnl (every other decoder works unchanged) and phpinfo() reports
+  dnl "Payload inflate => unavailable".  PHP itself almost always links
+  dnl the same shared libz, so this adds no new library to the process.
+  if test "$PHP_GUARD_ZLIB" != "no"; then
+    AC_CHECK_HEADER([zlib.h], [php_guard_zlib_h=yes], [php_guard_zlib_h=no])
+    AC_CHECK_LIB([z], [inflateInit2_], [php_guard_zlib_lib=yes], [php_guard_zlib_lib=no])
+    if test "$php_guard_zlib_h" = "yes" && test "$php_guard_zlib_lib" = "yes"; then
+      AC_DEFINE([HAVE_GUARD_ZLIB], [1],
+        [Define to 1 to inflate gzip/zlib payloads during shell normalization.])
+      PHP_ADD_LIBRARY([z], 1, [GUARD_SHARED_LIBADD])
+      AC_MSG_NOTICE([guard: using zlib to inflate gzip/zlib payloads])
+    else
+      AC_MSG_WARN([zlib.h or libz not found; gzip/zlib payloads stay encoded during shell normalization])
+    fi
+  else
+    AC_MSG_NOTICE([guard: guard-zlib disabled; gzip/zlib payloads stay encoded])
   fi
 
   dnl guard.c         module entry, INI table, hooks, request-id

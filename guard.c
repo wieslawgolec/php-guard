@@ -65,6 +65,13 @@ static atomic_ullong guard_request_counter = 0;
 static atomic_llong guard_last_rules_mtime     = 0;
 static atomic_llong guard_last_whitelist_mtime  = 0;
 
+/* CLOCK_MONOTONIC seconds of the last rules/whitelist reload check — set
+ * by every load path (MINIT, the RINIT auto-reload, guard_reload()).  With
+ * guard.reload_interval > 0 the stat()-based check of RINIT runs only
+ * once per interval per worker; the compare-exchange in
+ * guard_maybe_reload_rules() lets exactly one ZTS thread perform it. */
+static atomic_llong guard_last_reload_check = 0;
+
 ZEND_DECLARE_MODULE_GLOBALS(guard)
 
 PHP_GINIT_FUNCTION(guard)
@@ -96,6 +103,7 @@ PHP_GINIT_FUNCTION(guard)
     guard_globals->incoming_request_id_header = "";
     guard_globals->log_buffer       = 0;     /* opt-in: historic per-line writes */
     guard_globals->log_buffer_size  = 65536; /* 64 KiB flush cap              */
+    guard_globals->reload_interval  = 0;     /* mtime check on every request   */
     memset(&guard_globals->log_buf, 0, sizeof(smart_str));
     guard_globals->log_lines_this_request = 0;
     guard_globals->log_limit_reached = 0;
@@ -110,6 +118,7 @@ static PHP_INI_MH(OnUpdateMode);
 static PHP_INI_MH(OnUpdateEmptyRulesAction);
 static PHP_INI_MH(OnUpdateLogChannel);
 static PHP_INI_MH(OnUpdateLogFormat);
+static PHP_INI_MH(OnUpdateReloadInterval);
 
 PHP_INI_BEGIN()
     STD_PHP_INI_ENTRY("guard.log_file", GUARD_DEFAULT_LOG_FILE,
@@ -268,6 +277,19 @@ PHP_INI_BEGIN()
     STD_PHP_INI_ENTRY("guard.log_buffer_size", "65536",
                       PHP_INI_SYSTEM, OnUpdateLong,
                       log_buffer_size, zend_guard_globals, guard_globals)
+    /* Throttle of the per-request reload check.  Every RINIT compares the
+     * mtime of guard.rules_file and guard.whitelist_file (two stat()
+     * calls) and, when guard.policy_dir is configured, resolves the
+     * script path with realpath() for the directory-policy lookup.  With
+     * guard.reload_interval=N (seconds) each worker performs that check
+     * at most once per N seconds — a request that triggers no hooked
+     * function then runs an RINIT without a single guard syscall.  The
+     * trade-off is latency: a rules change is picked up within N seconds
+     * instead of at the next request, and guard_reload() (the explicit
+     * runtime reload) stays immediate.  0 (default) keeps the historic
+     * check on every request. */
+    PHP_INI_ENTRY("guard.reload_interval", "0", PHP_INI_SYSTEM,
+                  OnUpdateReloadInterval)
 PHP_INI_END()
 
 static int guard_random_bytes(void *buf, size_t len)
@@ -679,7 +701,8 @@ typedef void (*zif_handler)(INTERNAL_FUNCTION_PARAMETERS);
 #define GUARD_HOOK_MB_SEND_MAIL  11
 #define GUARD_HOOK_ERROR_LOG     12
 #define GUARD_HOOK_IMAP_OPEN     13
-#define GUARD_HOOK_COUNT         14
+#define GUARD_HOOK_PCNTL_FORK    14  /* transparent: LOG buffer fix only */
+#define GUARD_HOOK_COUNT         15
 
 static zif_handler  orig_handlers[GUARD_HOOK_COUNT];
 static const char  *hooked_names[GUARD_HOOK_COUNT];
@@ -710,12 +733,11 @@ static int guard_is_shell_func(const char *fn)
 /*   - wildcard globs in absolute path words (/b?n/c?t) are expanded     */
 /*     against the filesystem (guard_normalize_glob_word), so a rule on  */
 /*     /bin/cat catches /b?n/c?t — what the shell actually executes;     */
-/*   - when the command pipes through a base64 decoder (… | base64 -d),  */
-/*     inline base64-looking words are decoded and the printable payload */
-/*     is appended to the normalized copy, so rules match the payload    */
-/*     the shell will decode, not just the ciphertext.                   */
-/* Inputs without globs and base64 decode byte-identically to the        */
-/* previous normalizer, and both additions only ever ADD match           */
+/*   - encoded payloads are decoded and the printable text is appended   */
+/*     to the normalized copy, so rules match what the shell will run    */
+/*     rather than the ciphertext (guard_decode_pass, below).            */
+/* Inputs without globs and decoder contexts normalize byte-identically  */
+/* to the previous normalizer, and both additions only ever ADD match    */
 /* candidates for the rule engine (fail-safe: more blocking, never less, */
 /* and the raw-argument pass still runs first).                          */
 /* --------------------------------------------------------------------- */
@@ -735,10 +757,49 @@ static int guard_is_shell_func(const char *fn)
 #define GUARD_GLOB_MAX_WILDCARD 6     /* wildcard components per word     */
 #define GUARD_GLOB_MAX_DIRENTS  8192  /* directory entries scanned        */
 
-/* Bounds for the inline base64 decode. */
-#define GUARD_B64_MAX_CANDIDATES 4
-#define GUARD_B64_MAX_TOKEN      1024
-#define GUARD_B64_BUF            ((GUARD_B64_MAX_TOKEN * 3) / 4 + 1)
+/* --------------------------------------------------------------------- */
+/* Encoded-payload decoding                                               */
+/*                                                                       */
+/* Decoding starts only when the command chain contains a decoder: a     */
+/* pipe decoder (`base64 -d`, `openssl … -d -base64`, `base32 -d`,       */
+/* `xxd -r -p`), the line reverser `rev`, or an interpreter handed       */
+/* inline code (`python -c`, `perl -e`, `php -r`, `ruby -e`,             */
+/* `node -e`).  Every printable payload that can be unwrapped is         */
+/* appended to the normalized copy:                                      */
+/*                                                                       */
+/*   echo <b64>|base64 -d|sh                   one layer of base64        */
+/*   echo <b64 of b64>|base64 -d|base64 -d|sh    nested layers (<= 3)    */
+/*   echo <b64>|base64 -d|gunzip|sh             gzip/zlib blob (zlib)    */
+/*   echo <hex>|xxd -r -p|sh                    hex                      */
+/*   echo '<reversed text>'|rev|sh              reversed text            */
+/*   php -r 'eval(base64_decode("…"));'         payload inside the code  */
+/*   python3 -c "import base64;exec(…)"                                 */
+/*                                                                       */
+/* Each unwrapped payload is unwrapped again (a layer may hide another), */
+/* and the pass never executes anything.  It is bounded in every         */
+/* dimension — tokens, embedded runs, nesting depth, inflate output and  */
+/* the total number of appended bytes — and only ever adds match         */
+/* candidates: the raw-argument pass still runs first, and a command     */
+/* without a decoder context is left untouched.                          */
+/* --------------------------------------------------------------------- */
+#define GUARD_DEC_MAX_TOKENS     4     /* token-shaped words kept per call */
+#define GUARD_DEC_MAX_TOKEN      1024  /* longest token / embedded run    */
+#define GUARD_DEC_BUF            ((GUARD_DEC_MAX_TOKEN * 3) / 4 + 1)   /* decoded bytes of one token */
+#define GUARD_DEC_MAX_DEPTH      3     /* nested encodings unwrapped      */
+#define GUARD_DEC_MIN_EMBED      16    /* shortest embedded run decoded   */
+#define GUARD_DEC_MAX_RUNS       8     /* embedded runs decoded per text  */
+#define GUARD_DEC_BUDGET         32768 /* max decoded bytes appended/call */
+#define GUARD_DEC_REV_TEXT       2048  /* normalized bytes reversed (rev) */
+#ifdef HAVE_GUARD_ZLIB
+#define GUARD_INFLATE_BUF        8192  /* inflate output cap per blob     */
+#endif
+
+/* Decoders present in the command chain (bit flags). */
+#define GUARD_DEC_B64     0x01u
+#define GUARD_DEC_B32     0x02u
+#define GUARD_DEC_HEX     0x04u
+#define GUARD_DEC_REV     0x08u
+#define GUARD_DEC_INTERP  0x10u
 
 static int guard_b64_val(unsigned char c)
 {
@@ -750,13 +811,29 @@ static int guard_b64_val(unsigned char c)
     return -1;
 }
 
+static int guard_b32_val(unsigned char c)
+{
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a';        /* lenient: lower case */
+    if (c >= '2' && c <= '7') return c - '2' + 26;
+    return -1;
+}
+
+static int guard_hex_val(unsigned char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
 /* Does the word have the exact shape of a base64 token (>= 8 chars,
  * multiple of 4, alphabet only, '=' padding only at the end)? */
-static zend_bool guard_b64_candidate(const char *w, size_t len)
+static zend_bool guard_token_b64(const char *w, size_t len)
 {
     size_t i, pad = 0;
 
-    if (len < 8 || len > GUARD_B64_MAX_TOKEN || (len & 3) != 0) {
+    if (len < 8 || len > GUARD_DEC_MAX_TOKEN || (len & 3) != 0) {
         return 0;
     }
     for (i = 0; i < len; i++) {
@@ -769,6 +846,54 @@ static zend_bool guard_b64_candidate(const char *w, size_t len)
         }
     }
     return pad <= 2;
+}
+
+static zend_bool guard_token_b32(const char *w, size_t len)
+{
+    size_t i, pad = 0;
+
+    if (len < 8 || len > GUARD_DEC_MAX_TOKEN || (len & 7) != 0) {
+        return 0;
+    }
+    for (i = 0; i < len; i++) {
+        if (w[i] == '=') {
+            pad++;
+        } else if (pad || guard_b32_val((unsigned char)w[i]) < 0) {
+            return 0;
+        }
+    }
+    return pad <= 6;
+}
+
+static zend_bool guard_token_hex(const char *w, size_t len)
+{
+    if (len < 8 || len > GUARD_DEC_MAX_TOKEN || (len & 1) != 0) {
+        return 0;
+    }
+    for (size_t i = 0; i < len; i++) {
+        if (guard_hex_val((unsigned char)w[i]) < 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Cheap superset test deciding which words are kept for the decode pass
+ * (base64, base32 and hex tokens all live in this alphabet). */
+static zend_bool guard_token_shape(const char *w, size_t len)
+{
+    if (len < 8 || len > GUARD_DEC_MAX_TOKEN) {
+        return 0;
+    }
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)w[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || c == '+' || c == '/' ||
+              c == '=')) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 static zend_bool guard_b64_decode(const char *in, size_t inlen,
@@ -801,9 +926,62 @@ static zend_bool guard_b64_decode(const char *in, size_t inlen,
     return 1;
 }
 
+static zend_bool guard_b32_decode(const char *in, size_t inlen,
+                                  char *out, size_t outsz, size_t *outlen)
+{
+    size_t o = 0;
+    unsigned acc = 0;
+    int bits = 0;
+
+    for (size_t i = 0; i < inlen; i++) {
+        int v;
+        if (in[i] == '=') {
+            break;
+        }
+        v = guard_b32_val((unsigned char)in[i]);
+        if (v < 0) {
+            return 0;
+        }
+        acc = (acc << 5) | (unsigned)v;
+        bits += 5;
+        if (bits >= 8) {
+            bits -= 8;
+            if (o >= outsz) {
+                return 0;
+            }
+            out[o++] = (char)((acc >> bits) & 0xff);
+        }
+    }
+    *outlen = o;
+    return 1;
+}
+
+static zend_bool guard_hex_decode(const char *in, size_t inlen,
+                                  char *out, size_t outsz, size_t *outlen)
+{
+    size_t o = 0;
+
+    if ((inlen & 1) != 0) {
+        return 0;
+    }
+    for (size_t i = 0; i < inlen; i += 2) {
+        int hi = guard_hex_val((unsigned char)in[i]);
+        int lo = guard_hex_val((unsigned char)in[i + 1]);
+        if (hi < 0 || lo < 0) {
+            return 0;
+        }
+        if (o >= outsz) {
+            return 0;
+        }
+        out[o++] = (char)((hi << 4) | lo);
+    }
+    *outlen = o;
+    return 1;
+}
+
 /* Only printable decodes are appended: binary junk in the match subject
  * is noise, and a real payload is printable text. */
-static zend_bool guard_b64_printable(const char *s, size_t len)
+static zend_bool guard_decode_printable(const char *s, size_t len)
 {
     if (len < 4) {
         return 0;
@@ -818,6 +996,436 @@ static zend_bool guard_b64_printable(const char *s, size_t len)
         }
     }
     return 1;
+}
+
+#ifdef HAVE_GUARD_ZLIB
+/* Inflate a gzip/zlib (or raw deflate) blob into out, stopping at the
+ * output cap.  Returns 1 when at least four bytes were produced: a
+ * complete stream, or the truncated prefix of one that expands past the
+ * cap (a few hundred compressed bytes can hide megabytes — a "zip bomb"
+ * must not pin memory here, and the prefix is still matchable text). */
+static int guard_inflate(const unsigned char *in, size_t inlen,
+                         unsigned char *out, size_t outsz, size_t *outlen)
+{
+    static const int wbits[2] = { 15 + 32, -15 };  /* zlib/gzip, raw deflate */
+    int k;
+
+    for (k = 0; k < 2; k++) {
+        z_stream zs;
+        int rc;
+
+        memset(&zs, 0, sizeof(zs));
+        if (inflateInit2(&zs, wbits[k]) != Z_OK) {
+            continue;
+        }
+        zs.next_in   = (Bytef *)in;
+        zs.avail_in  = (uInt)inlen;
+        zs.next_out  = out;
+        zs.avail_out = (uInt)outsz;
+        rc = inflate(&zs, Z_FINISH);
+        *outlen = outsz - zs.avail_out;
+        inflateEnd(&zs);
+        if (*outlen < 4) {
+            continue;
+        }
+        /* gzip/zlib: accept the truncated prefix too (Z_BUF_ERROR once
+         * the cap is hit).  Raw deflate only when the stream ended
+         * cleanly — random bytes otherwise "decompress" to garbage. */
+        if (rc == Z_STREAM_END || (k == 0 && rc == Z_BUF_ERROR)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+#endif
+
+/* State of one decode pass (stack of the caller, cold path only). */
+typedef struct {
+    smart_str *out;        /* the normalized match subject being built   */
+    unsigned   ctx;        /* GUARD_DEC_* decoders of the command chain  */
+    int        depth;      /* nesting level of the payload being unwrapped */
+    size_t     budget;     /* bytes still allowed to be appended         */
+    char       dec[GUARD_DEC_BUF];          /* decoded bytes of one token */
+    char       run[GUARD_DEC_MAX_TOKEN];    /* URL-safe -> standard copy  */
+    char       rev[GUARD_DEC_REV_TEXT];     /* reversed text for rev(1)   */
+#ifdef HAVE_GUARD_ZLIB
+    unsigned char inf[GUARD_INFLATE_BUF];   /* inflate output             */
+#endif
+} guard_decode_ctx;
+
+static void guard_decode_text(guard_decode_ctx *dc, const char *s, size_t len);
+
+/* Append one unwrapped payload and keep unwrapping it — one layer of
+ * encoding routinely hides the next. */
+static void guard_decode_emit(guard_decode_ctx *dc, const char *s, size_t len)
+{
+    if (len == 0 || dc->budget == 0) {
+        return;
+    }
+    if (len > dc->budget) {
+        len = dc->budget;
+    }
+    smart_str_appendc(dc->out, ' ');
+    smart_str_appendl(dc->out, s, len);
+    dc->budget -= len;
+
+    if (dc->depth < GUARD_DEC_MAX_DEPTH) {
+        /* s may live in one of the scratch buffers the nested decodes
+         * write into (a decoded token, an inflate output): recurse on a
+         * private copy so the scan below never reads its own output. */
+        char *copy = (char *)malloc(len);
+        if (copy) {
+            memcpy(copy, s, len);
+            dc->depth++;
+            guard_decode_text(dc, copy, len);
+            dc->depth--;
+            free(copy);
+        }
+    }
+}
+
+/* Decoded bytes: printable text is the payload; a compressed blob (the
+ * `base64 -d | gunzip` shape) is inflated first.  Anything else — binary
+ * that is not a zlib/gzip stream — is dropped, and the ciphertext stays
+ * in the match subject exactly as before. */
+static void guard_decode_bytes(guard_decode_ctx *dc,
+                               const unsigned char *b, size_t blen)
+{
+    if (blen < 4) {
+        return;
+    }
+    if (guard_decode_printable((const char *)b, blen)) {
+        guard_decode_emit(dc, (const char *)b, blen);
+        return;
+    }
+#ifdef HAVE_GUARD_ZLIB
+    {
+        size_t olen = 0;
+        if (guard_inflate(b, blen, dc->inf, sizeof(dc->inf), &olen) &&
+            guard_decode_printable((const char *)dc->inf, olen)) {
+            guard_decode_emit(dc, (const char *)dc->inf, olen);
+        }
+    }
+#endif
+}
+
+/* Decode s as ONE token with every decoder the command chain contains
+ * (a hex string is also base64-shaped: let the printable check decide).
+ * Returns 1 when s was a whole token of one of them. */
+static int guard_decode_token(guard_decode_ctx *dc, const char *s, size_t len)
+{
+    size_t olen = 0;
+    int decoded = 0;
+
+    while (len && (s[len - 1] == ' ' || s[len - 1] == '\n' ||
+                   s[len - 1] == '\r' || s[len - 1] == '\t')) {
+        len--;
+    }
+    while (len && (*s == ' ' || *s == '\n' || *s == '\r' || *s == '\t')) {
+        s++;
+        len--;
+    }
+    if (len < 8 || len > GUARD_DEC_MAX_TOKEN) {
+        return 0;
+    }
+
+    if ((dc->ctx & GUARD_DEC_B64) && guard_token_b64(s, len)) {
+        if (guard_b64_decode(s, len, dc->dec, sizeof(dc->dec), &olen)) {
+            decoded = 1;
+            guard_decode_bytes(dc, (const unsigned char *)dc->dec, olen);
+        }
+    }
+    if ((dc->ctx & GUARD_DEC_B32) && guard_token_b32(s, len)) {
+        if (guard_b32_decode(s, len, dc->dec, sizeof(dc->dec), &olen)) {
+            decoded = 1;
+            guard_decode_bytes(dc, (const unsigned char *)dc->dec, olen);
+        }
+    }
+    if ((dc->ctx & GUARD_DEC_HEX) && guard_token_hex(s, len)) {
+        if (guard_hex_decode(s, len, dc->dec, sizeof(dc->dec), &olen)) {
+            decoded = 1;
+            guard_decode_bytes(dc, (const unsigned char *)dc->dec, olen);
+        }
+    }
+    return decoded;
+}
+
+/* Character of an embedded run: base64 or base64url (python's
+ * urlsafe_b64decode, JWT-style tokens), never the '=' padding. */
+static int guard_run_char(unsigned char c)
+{
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+           (c >= '0' && c <= '9') || c == '+' || c == '/' ||
+           c == '-' || c == '_';
+}
+
+/* One embedded run: a payload carried INSIDE another text — the string
+ * literal of `php -r 'eval(base64_decode("…"))'`, or a layer hidden in a
+ * decoded payload. */
+static void guard_decode_run(guard_decode_ctx *dc, const char *s, size_t len)
+{
+    size_t olen = 0, i, n;
+
+    while (len && *s == '=') {        /* rev(1) moves the padding up front */
+        s++;
+        len--;
+    }
+    if (len < GUARD_DEC_MIN_EMBED) {
+        return;
+    }
+    if (len > GUARD_DEC_MAX_TOKEN) {
+        len = GUARD_DEC_MAX_TOKEN;
+    }
+
+    /* hex: bytes.fromhex('…'), pack('H*'), an inner xxd-style layer */
+    if ((len & 1) == 0 && guard_token_hex(s, len) &&
+        guard_hex_decode(s, len, dc->dec, sizeof(dc->dec), &olen)) {
+        guard_decode_bytes(dc, (const unsigned char *)dc->dec, olen);
+    }
+
+    /* base64 / base64url: whole 4-character groups only, so unpadded
+     * input still decodes */
+    n = len & ~(size_t)3;
+    if (n < GUARD_DEC_MIN_EMBED) {
+        return;
+    }
+    for (i = 0; i < n; i++) {
+        char c = s[i];
+        dc->run[i] = (c == '-') ? '+' : (c == '_') ? '/' : c;
+    }
+    if (guard_b64_decode(dc->run, n, dc->dec, sizeof(dc->dec), &olen)) {
+        guard_decode_bytes(dc, (const unsigned char *)dc->dec, olen);
+    }
+}
+
+/* A text that may itself be encoded: try it as one token, else as the
+ * carrier of embedded runs (a whole token has nothing embedded — its
+ * only run is itself). */
+static void guard_decode_text(guard_decode_ctx *dc, const char *s, size_t len)
+{
+    size_t i = 0;
+    int runs = 0;
+
+    if (guard_decode_token(dc, s, len)) {
+        return;
+    }
+
+    while (i < len && runs < GUARD_DEC_MAX_RUNS) {
+        size_t j;
+        if (!guard_run_char((unsigned char)s[i])) {
+            i++;
+            continue;
+        }
+        j = i;
+        while (j < len && j - i <= GUARD_DEC_MAX_TOKEN &&
+               guard_run_char((unsigned char)s[j])) {
+            j++;
+        }
+        /* '=' padding belongs to the run it follows ("…=="), a '=' in
+         * the middle (key=value) separates two runs. */
+        if (j - i >= 4 && j < len && s[j] == '=') {
+            if (j + 1 < len && s[j + 1] == '=') {
+                j += 2;
+            } else {
+                j++;
+            }
+        }
+        if (j - i >= GUARD_DEC_MIN_EMBED) {
+            runs++;
+            guard_decode_run(dc, s + i, j - i);
+        }
+        i = j;
+    }
+}
+
+/* The decode pass proper, after the word pass has built the normalized
+ * text and gathered the decoder context. */
+static void guard_decode_pass(guard_decode_ctx *dc,
+                              const char (*tok)[GUARD_DEC_MAX_TOKEN],
+                              const size_t *toklen, int ntok,
+                              const char *s, size_t len)
+{
+    for (int i = 0; i < ntok; i++) {
+        guard_decode_token(dc, tok[i], toklen[i]);
+    }
+
+    if (dc->ctx & GUARD_DEC_REV) {
+        /* rev(1) reverses every line it is fed, so the next pipe stage
+         * receives the reversed text: offer the reversed normalized
+         * command as a match candidate (the leading words come last,
+         * which rules do not care about). */
+        size_t n = dc->out->s ? ZSTR_LEN(dc->out->s) : 0;
+        if (n > sizeof(dc->rev)) {
+            n = sizeof(dc->rev);
+        }
+        if (n >= 4) {
+            const char *p = ZSTR_VAL(dc->out->s);
+            for (size_t k = 0; k < n; k++) {
+                dc->rev[k] = p[n - 1 - k];
+            }
+            guard_decode_emit(dc, dc->rev, n);
+        }
+    }
+
+    if (dc->ctx & GUARD_DEC_INTERP) {
+        /* The payload is a string literal inside the inline code: scan
+         * the raw arguments for embedded runs. */
+        guard_decode_text(dc, s, len);
+    }
+}
+
+/* Decoder names recognized at the start of a pipeline stage. */
+#define GUARD_TOOL_NONE  0
+#define GUARD_TOOL_B64   1
+#define GUARD_TOOL_B32   2
+#define GUARD_TOOL_XXD   3
+
+/* Word-by-word decoder context gathered during the word pass. */
+typedef struct {
+    unsigned ctx;            /* GUARD_DEC_* flags                       */
+    int      prev_tool;      /* the previous word named this decoder    */
+    int      interp_words;   /* words still to inspect for an inline-code flag */
+    int      openssl_seen, openssl_dec, openssl_b64;
+    char     tok[GUARD_DEC_MAX_TOKENS][GUARD_DEC_MAX_TOKEN];
+    size_t   toklen[GUARD_DEC_MAX_TOKENS];
+    int      ntok;
+} guard_norm_state;
+
+/* `-d`, `-D`, `--decode`, or a short option cluster holding `d` (`-di`,
+ * `-id` — GNU base64's --ignore-garbage). */
+static int guard_is_decode_flag(const char *w)
+{
+    size_t n = strlen(w);
+
+    if (strcmp(w, "-d") == 0 || strcmp(w, "-D") == 0 ||
+        strcmp(w, "--decode") == 0) {
+        return 1;
+    }
+    return n >= 2 && n <= 3 && w[0] == '-' && w[1] != '-' &&
+           strchr(w, 'd') != NULL;
+}
+
+/* `xxd -r`, `-rp`, `-rps`, `--reverse`. */
+static int guard_is_xxd_reverse(const char *w)
+{
+    size_t n = strlen(w);
+
+    if (strcmp(w, "--reverse") == 0) {
+        return 1;
+    }
+    return n >= 2 && n <= 4 && w[0] == '-' && w[1] != '-' &&
+           strchr(w, 'r') != NULL;
+}
+
+/* python, python3, python3.12, perl, php, ruby, node, nodejs, deno, lua:
+ * interpreters that take code (and therefore an encoded payload) inline. */
+static int guard_is_interpreter(const char *base)
+{
+    static const char *const names[] = {
+        "perl", "php", "ruby", "node", "nodejs", "deno", "lua", NULL
+    };
+
+    if (strncmp(base, "python", 6) == 0) {
+        for (const char *p = base + 6; *p; p++) {
+            if (!(( *p >= '0' && *p <= '9') || *p == '.')) {
+                return 0;
+            }
+        }
+        return 1;
+    }
+    for (int i = 0; names[i]; i++) {
+        if (strcmp(base, names[i]) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* The inline-code option of an interpreter: python -c, perl -e/-E,
+ * php -r/-R/-B/-E, ruby -e, node -e/-p/--eval/--print. */
+static int guard_is_inline_code_flag(const char *w)
+{
+    static const char *const flags[] = {
+        "-c", "-e", "-E", "-r", "-R", "-B", "-p", "-pe",
+        "--eval", "--print", NULL
+    };
+
+    if (w[0] != '-') {
+        return 0;
+    }
+    for (int i = 0; flags[i]; i++) {
+        if (strcmp(w, flags[i]) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Record one flushed word: token-shaped words are kept for the decode
+ * pass, decoder/tool names and their options build the context. */
+static void guard_norm_note_word(guard_norm_state *st, const char *w, size_t wl)
+{
+    const char *base = strrchr(w, '/');
+
+    base = base ? base + 1 : w;
+
+    if (st->ntok < GUARD_DEC_MAX_TOKENS && guard_token_shape(w, wl)) {
+        memcpy(st->tok[st->ntok], w, wl);
+        st->toklen[st->ntok] = wl;
+        st->ntok++;
+    }
+
+    /* An interpreter's inline-code option follows its name within three
+     * words (php -d x=1 -r …). */
+    if (st->interp_words > 0) {
+        st->interp_words--;
+        if (guard_is_inline_code_flag(w)) {
+            st->ctx |= GUARD_DEC_INTERP;
+            st->interp_words = 0;
+        }
+    }
+
+    /* openssl enc -d -base64 / openssl base64 -d: the base64 option and
+     * the decrypt option may appear in either order. */
+    if (st->openssl_seen) {
+        if (strcmp(w, "-d") == 0 || strcmp(w, "--decrypt") == 0) {
+            st->openssl_dec = 1;
+        } else if (strcmp(w, "-base64") == 0 || strcmp(w, "-a") == 0 ||
+                   strcmp(base, "base64") == 0) {
+            st->openssl_b64 = 1;
+        }
+        if (st->openssl_dec && st->openssl_b64) {
+            st->ctx |= GUARD_DEC_B64;
+        }
+    }
+
+    /* The option word right after a decoder name decides the format. */
+    if (wl > 0 && w[0] == '-' && st->prev_tool != GUARD_TOOL_NONE) {
+        if (st->prev_tool == GUARD_TOOL_B64 && guard_is_decode_flag(w)) {
+            st->ctx |= GUARD_DEC_B64;
+        } else if (st->prev_tool == GUARD_TOOL_B32 && guard_is_decode_flag(w)) {
+            st->ctx |= GUARD_DEC_B32;
+        } else if (st->prev_tool == GUARD_TOOL_XXD && guard_is_xxd_reverse(w)) {
+            st->ctx |= GUARD_DEC_HEX;
+        }
+        st->prev_tool = GUARD_TOOL_NONE;
+        return;
+    }
+
+    st->prev_tool = GUARD_TOOL_NONE;
+    if (strcmp(base, "base64") == 0) {
+        st->prev_tool = GUARD_TOOL_B64;
+    } else if (strcmp(base, "base32") == 0) {
+        st->prev_tool = GUARD_TOOL_B32;
+    } else if (strcmp(base, "xxd") == 0) {
+        st->prev_tool = GUARD_TOOL_XXD;
+    } else if (strcmp(base, "rev") == 0) {
+        st->ctx |= GUARD_DEC_REV;
+    } else if (strcmp(base, "openssl") == 0) {
+        st->openssl_seen = 1;
+    } else if (guard_is_interpreter(base)) {
+        st->interp_words = 3;
+    }
 }
 
 /* Shell-faithful ordering of one component's matches.  Shells present
@@ -985,11 +1593,9 @@ static void guard_append_shell_normalized(smart_str *out,
     int ansi = 0;   /* inside $'...' ANSI-C quoting */
     smart_str word = {0};
     int word_glob = 0;      /* current word has unquoted ? * or [        */
-    int prev_was_decoder = 0; /* previous word was <path>/base64        */
-    int b64_seen = 0;       /* a "base64 -d"-style decoder is in the cmd */
-    struct { char data[GUARD_B64_MAX_TOKEN]; size_t len; }
-        b64c[GUARD_B64_MAX_CANDIDATES];
-    int nb64c = 0;
+    guard_norm_state st;
+
+    memset(&st, 0, sizeof(st));
 
 #define GUARD_NORM_PUTC(ch, glob) do { \
         char _c = (char)(ch); \
@@ -1010,28 +1616,10 @@ static void guard_append_shell_normalized(smart_str *out,
             smart_str_0(&word); \
             _w = word.s ? ZSTR_VAL(word.s) : ""; \
             _wl = word.s ? ZSTR_LEN(word.s) : 0; \
-            /* base64 decoder detection: "<path/>base64" then a decode \
-             * flag; the pipe/semicolon separators flush both as words */ \
-            { \
-                const char *_base = strrchr(_w, '/'); \
-                _base = _base ? _base + 1 : _w; \
-                if (strcmp(_base, "base64") == 0) { \
-                    prev_was_decoder = 1; \
-                } else { \
-                    if (prev_was_decoder && (strcmp(_w, "-d") == 0 || \
-                                             strcmp(_w, "-D") == 0 || \
-                                             strcmp(_w, "--decode") == 0)) { \
-                        b64_seen = 1; \
-                    } \
-                    prev_was_decoder = 0; \
-                } \
-            } \
-            if (nb64c < GUARD_B64_MAX_CANDIDATES && \
-                guard_b64_candidate(_w, _wl)) { \
-                memcpy(b64c[nb64c].data, _w, _wl); \
-                b64c[nb64c].len = _wl; \
-                nb64c++; \
-            } \
+            /* decoder context + token collection: see guard_norm_note_word; \
+             * the pipe/semicolon separators flush words, so "x|base64" and \
+             * "x | base64" both register the decoder */ \
+            guard_norm_note_word(&st, _w, _wl); \
             smart_str_appendl(out, _w, _wl); \
         } \
         if (word.s) { \
@@ -1188,24 +1776,21 @@ static void guard_append_shell_normalized(smart_str *out,
 
     GUARD_NORM_FLUSH();
 
-    /* Inline base64 payloads: when the command pipes through a base64
-     * decoder, append the decoded form of every base64-shaped token so
-     * rules match the payload the shell will actually execute. */
-    if (b64_seen) {
-        for (int i = 0; i < nb64c; i++) {
-            char dec[GUARD_B64_BUF];
-            size_t declen = 0;
-            if (guard_b64_decode(b64c[i].data, b64c[i].len,
-                                 dec, sizeof(dec), &declen) &&
-                guard_b64_printable(dec, declen)) {
-                smart_str_appendc(out, ' ');
-                smart_str_appendl(out, dec, declen);
-            }
-        }
-    }
-
 #undef GUARD_NORM_FLUSH
 #undef GUARD_NORM_PUTC
+
+    /* Encoded payloads (see the block comment above): only when the
+     * command chain contains a decoder, interpreter or rev. */
+    if (st.ctx & (GUARD_DEC_B64 | GUARD_DEC_B32 | GUARD_DEC_HEX |
+                  GUARD_DEC_REV | GUARD_DEC_INTERP)) {
+        guard_decode_ctx dc;
+
+        dc.out    = out;
+        dc.ctx    = st.ctx;
+        dc.depth  = 0;
+        dc.budget = GUARD_DEC_BUDGET;
+        guard_decode_pass(&dc, st.tok, st.toklen, st.ntok, s, len);
+    }
 }
 
 /* Bounded rendering of array arguments so proc_open(['/bin/sh','-c',$cmd])
@@ -1698,6 +2283,22 @@ static void hook_error_log(INTERNAL_FUNCTION_PARAMETERS)
                       orig_handlers[GUARD_HOOK_ERROR_LOG], 1);
 }
 
+/* pcntl_fork(): a transparent pass-through with one side effect.  A child
+ * created mid-request inherits a copy of the parent's request-scoped LOG
+ * buffer (guard.log_buffer=1); without the reset below BOTH processes
+ * would flush the pre-fork lines at their own shutdown and every buffered
+ * LOG row logged before the fork would appear twice in the log.  The
+ * parent keeps and flushes its copy; the child (fork() returned 0)
+ * starts with an empty buffer.  No rule evaluation, no log line — the
+ * hook is invisible to the policy. */
+static void hook_pcntl_fork(INTERNAL_FUNCTION_PARAMETERS)
+{
+    orig_handlers[GUARD_HOOK_PCNTL_FORK](INTERNAL_FUNCTION_PARAM_PASSTHRU);
+    if (Z_TYPE_P(return_value) == IS_LONG && Z_LVAL_P(return_value) == 0) {
+        guard_log_buffer_reset();
+    }
+}
+
 DEFINE_HOOK(exec,         GUARD_HOOK_EXEC)
 DEFINE_HOOK(system,       GUARD_HOOK_SYSTEM)
 DEFINE_HOOK(shell_exec,   GUARD_HOOK_SHELL_EXEC)
@@ -1718,16 +2319,19 @@ DEFINE_HOOK(mb_send_mail, GUARD_HOOK_MB_SEND_MAIL)
 DEFINE_HOOK(imap_open, GUARD_HOOK_IMAP_OPEN)
 
 /* Shared hook table (MINIT installs, RINIT retries late-loading slots,
- * MSHUTDOWN restores). */
+ * MSHUTDOWN restores).  pcntl_fork is last: it is transparent for the
+ * policy (no rule evaluation, no log line) and only resets the child's
+ * inherited LOG buffer. */
 static const char *const guard_hook_names[GUARD_HOOK_COUNT] = {
     "exec","system","shell_exec","passthru","proc_open",
     "popen","pcntl_exec","putenv","dl","assert","mail","mb_send_mail",
-    "error_log","imap_open"
+    "error_log","imap_open","pcntl_fork"
 };
 static zif_handler guard_hook_fns[GUARD_HOOK_COUNT] = {
     hook_exec, hook_system, hook_shell_exec, hook_passthru, hook_proc_open,
     hook_popen, hook_pcntl_exec, hook_putenv, hook_dl, hook_assert,
-    hook_mail, hook_mb_send_mail, hook_error_log, hook_imap_open
+    hook_mail, hook_mb_send_mail, hook_error_log, hook_imap_open,
+    hook_pcntl_fork
 };
 
 /* Hook one internal function by name. Returns 1 when the hook was
@@ -1918,6 +2522,103 @@ static zend_op_array *guard_compile_string(zend_string *source_string,
 }
 #endif
 
+static zend_long guard_mono_seconds(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (zend_long)ts.tv_sec;
+}
+
+/* Remember the mtime of both policy files (plain stat(), the call the
+ * RINIT check uses, so the two can never disagree).  A file that cannot
+ * be stat'ed is recorded as 0: the first check that sees it re-loads. */
+static void guard_record_policy_mtimes(void)
+{
+    struct stat st;
+    const char *p;
+
+    p = GUARD_G(rules_file);
+    atomic_store(&guard_last_rules_mtime,
+                 (p && *p && stat(p, &st) == 0) ? (long long)st.st_mtime : 0);
+    p = GUARD_G(whitelist_file);
+    atomic_store(&guard_last_whitelist_mtime,
+                 (p && *p && stat(p, &st) == 0) ? (long long)st.st_mtime : 0);
+}
+
+/* The one load path for rules + whitelist.  The mtimes are recorded
+ * BEFORE the load and the reload-check clock is restarted after it:
+ *   - a change racing the load is seen again by the next check (one
+ *     redundant reload — the fail-safe direction);
+ *   - the first RINIT after MINIT no longer re-loads a rules file that
+ *     was just read (every rule warning used to be printed twice at
+ *     startup: "PHP Startup" and "PHP Request Startup");
+ *   - guard.reload_interval windows always start at a load. */
+static void guard_load_rules_now(void)
+{
+    guard_record_policy_mtimes();
+    guard_load_rules();
+    atomic_store(&guard_last_reload_check, guard_mono_seconds());
+}
+
+/* Compare the mtime of the rules and whitelist files with the ones seen
+ * at the last load; re-load on any change. */
+static void guard_check_policy_files(void)
+{
+    struct stat st;
+    int need_reload = 0;
+
+    const char *rules_path = GUARD_G(rules_file);
+    if (rules_path && *rules_path && stat(rules_path, &st) == 0) {
+        if ((long long)st.st_mtime !=
+            atomic_load(&guard_last_rules_mtime)) {
+            need_reload = 1;
+            atomic_store(&guard_last_rules_mtime,
+                         (long long)st.st_mtime);
+        }
+    }
+
+    const char *wl_path = GUARD_G(whitelist_file);
+    if (wl_path && *wl_path && stat(wl_path, &st) == 0) {
+        if ((long long)st.st_mtime !=
+            atomic_load(&guard_last_whitelist_mtime)) {
+            need_reload = 1;
+            atomic_store(&guard_last_whitelist_mtime,
+                         (long long)st.st_mtime);
+        }
+    }
+
+    if (need_reload) {
+        guard_load_rules_now();
+    }
+}
+
+/* RINIT entry: the mtime check, throttled by guard.reload_interval.  With
+ * the interval at 0 (default) this is the historic check on every
+ * request — two stat() calls; with N > 0 the check runs at most once per
+ * N seconds per worker and every other request skips it entirely. */
+static void guard_maybe_reload_rules(void)
+{
+    zend_long interval = GUARD_G(reload_interval);
+
+    if (interval > 0) {
+        /* long long: the exact type of the atomic, so the expected-value
+         * pointer is valid on every ABI (zend_long is 32-bit where long
+         * is). */
+        long long now  = (long long)guard_mono_seconds();
+        long long last = atomic_load(&guard_last_reload_check);
+
+        if (now - last < (long long)interval) {
+            return;                 /* checked recently: no stat() now */
+        }
+        if (!atomic_compare_exchange_strong(&guard_last_reload_check,
+                                            &last, now)) {
+            return;                 /* another thread is checking */
+        }
+    }
+    guard_check_policy_files();
+}
+
 ZEND_BEGIN_ARG_INFO_EX(arginfo_guard_reload, 0, 0, 0)
 ZEND_END_ARG_INFO()
 
@@ -1930,7 +2631,8 @@ PHP_FUNCTION(guard_reload)
             "guard.allow_runtime_reload=1 in php.ini or the FPM pool to enable");
         RETURN_FALSE;
     }
-    guard_load_rules();
+    /* Explicit reloads are never delayed by guard.reload_interval. */
+    guard_load_rules_now();
     RETURN_TRUE;
 }
 
@@ -2025,6 +2727,34 @@ static PHP_INI_MH(OnUpdateEmptyRulesAction)
         return FAILURE;
     }
     GUARD_G(empty_rules_action) = val;
+    return SUCCESS;
+}
+
+/* guard.reload_interval: non-negative seconds.  A negative or
+ * non-numeric value keeps the historic behaviour (check on every
+ * request) — the fail-safe side of the trade, since 0 never delays a
+ * rules change — and is reported like every other invalid directive. */
+static PHP_INI_MH(OnUpdateReloadInterval)
+{
+    zend_long val;
+    double dval;
+    zend_uchar type;
+
+    if (!new_value || ZSTR_LEN(new_value) == 0) {
+        GUARD_G(reload_interval) = 0;
+        return SUCCESS;
+    }
+    type = is_numeric_string(ZSTR_VAL(new_value), ZSTR_LEN(new_value),
+                             &val, &dval, 0);
+    if (type != IS_LONG || val < 0) {
+        php_error_docref(NULL, E_WARNING,
+            "guard.reload_interval: invalid value '%s' (expected whole "
+            "seconds >= 0); using 0 (check on every request)",
+            ZSTR_VAL(new_value));
+        GUARD_G(reload_interval) = 0;
+        return FAILURE;
+    }
+    GUARD_G(reload_interval) = val;
     return SUCCESS;
 }
 
@@ -2321,7 +3051,7 @@ PHP_MINIT_FUNCTION(guard)
     }
 
     guard_check_uncovered_sinks();
-    guard_load_rules();
+    guard_load_rules_now();
     guard_load_dir_policies(GUARD_G(policy_dir));
 
     for (int i = 0; i < GUARD_HOOK_COUNT; i++) {
@@ -2394,33 +3124,13 @@ PHP_RINIT_FUNCTION(guard)
      * when its RSHUTDOWN was skipped), so this request starts clean. */
     guard_flush_log_buffer();
 
-    /* Auto-reload when rules or whitelist file mtime changes */
-    struct stat st;
-    int need_reload = 0;
-
-    const char *rules_path = GUARD_G(rules_file);
-    if (rules_path && *rules_path && stat(rules_path, &st) == 0) {
-        if ((long long)st.st_mtime !=
-            atomic_load(&guard_last_rules_mtime)) {
-            need_reload = 1;
-            atomic_store(&guard_last_rules_mtime,
-                         (long long)st.st_mtime);
-        }
-    }
-
-    const char *wl_path = GUARD_G(whitelist_file);
-    if (wl_path && *wl_path && stat(wl_path, &st) == 0) {
-        if ((long long)st.st_mtime !=
-            atomic_load(&guard_last_whitelist_mtime)) {
-            need_reload = 1;
-            atomic_store(&guard_last_whitelist_mtime,
-                         (long long)st.st_mtime);
-        }
-    }
-
-    if (need_reload) {
-        guard_load_rules();
-    }
+    /* Auto-reload when rules or whitelist file mtime changes — on every
+     * request (guard.reload_interval=0, the default) or, with an interval
+     * set, at most once per interval: this and the directory-policy
+     * lookup above are the only syscalls guard makes in RINIT, so with
+     * guard.reload_interval > 0 a request that triggers no hooked
+     * function runs an RINIT without any guard syscall at all. */
+    guard_maybe_reload_rules();
 
     /* Offline rule tester (guard.test_rule): runs at CLI/phpdbg request
      * startup — after any mtime-triggered reload so the report reflects
@@ -2499,6 +3209,19 @@ PHP_MINFO_FUNCTION(guard)
     php_info_print_table_row(2, "Rule engine", "POSIX ERE (regcomp/regexec)");
 #endif
     php_info_print_table_row(2, "Loaded policy", counts);
+    /* Shell-normalization payload decoding: gzip/zlib blobs are inflated
+     * when the build found zlib (tests/test_shell_normalize.php reads
+     * this row to decide whether the gunzip scenario applies). */
+#ifdef HAVE_GUARD_ZLIB
+    {
+        char zbuf[64];
+        snprintf(zbuf, sizeof(zbuf), "zlib %s", zlibVersion());
+        php_info_print_table_row(2, "Payload inflate", zbuf);
+    }
+#else
+    php_info_print_table_row(2, "Payload inflate",
+                             "unavailable (built without zlib)");
+#endif
     php_info_print_table_end();
     DISPLAY_INI_ENTRIES();
 }

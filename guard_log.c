@@ -1027,6 +1027,17 @@ void guard_flush_log_buffer(void)
     smart_str_free(&buf);
 }
 
+/* Drop the request-scoped LOG buffer without writing it (pcntl_fork()
+ * child: the inherited copy of the parent's buffered lines would be
+ * flushed a second time at the child's shutdown). */
+void guard_log_buffer_reset(void)
+{
+    if (GUARD_G(log_buf).s) {
+        zend_string_release(GUARD_G(log_buf).s);
+    }
+    memset(&GUARD_G(log_buf), 0, sizeof(smart_str));
+}
+
 void guard_write_log(
     const char *path,
     const char *action,
